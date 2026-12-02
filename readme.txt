@@ -4,7 +4,7 @@ Tags: ai, content-automation, seo, productivity, image-optimization
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.2.10
+Stable tag: 2.2.11
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -119,6 +119,9 @@ For help, please use the WordPress.org plugin support forum for Skyline AI Pro â
 You can also contact the author by email at admin@lgwu.net. Please include your WordPress version, PHP version, the plugin version, and the steps to reproduce any problem.
 
 == Changelog ==
+
+= 2.2.11 =
+* WordPress.org review remediation: the `skylaipr_spider_single` AJAX action now requires the `upload_files` capability and checks `edit_post` on the submitted post ID, so a Contributor can no longer save remote files into the media library or attach them to posts they cannot edit. Downloaded content is now verified as a real image by inspecting its bytes (JPEG, PNG, GIF and WebP only); the file extension and stored MIME type come from the detected image type instead of the response `Content-Type` header, so a non-image file served with a spoofed image content type is rejected.
 
 = 2.2.10 =
 * WordPress.org review remediation (round 2): all plugin identifiers now use the unique `skylaipr_` prefix (longer than four characters) â€” PHP functions and classes, constants, AJAX actions, option and transient names, post meta keys, cron hooks, menu slug, script/style handles and JavaScript globals; existing sites keep their settings through a one-time upgrade migration that copies old option values to the new names, renames post meta keys, and clears pending events under the old cron hook names. The plugin slug, text domain (`skyline-ai-pro`) and log/Trash locations are unchanged.

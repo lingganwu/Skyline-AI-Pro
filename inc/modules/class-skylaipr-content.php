@@ -484,14 +484,16 @@ class Skylaipr_Content {
         }
         if(strlen($file_data) < 500) return ['error' => '文件太小(<500B)'];
 
-        $filename = 'sp_' . wp_date('YmdHis') . '_' . substr($img_hash, 0, 6) . '.jpg'; 
-        $content_type = wp_remote_retrieve_header($res, 'content-type');
-        
-        if($content_type) {
-            if(strpos($content_type, 'png')!==false) $filename = str_replace('.jpg', '.png', $filename);
-            elseif(strpos($content_type, 'gif')!==false) $filename = str_replace('.jpg', '.gif', $filename);
-            elseif(strpos($content_type, 'webp')!==false) $filename = str_replace('.jpg', '.webp', $filename);
-        }
+        // v2.2.11（WP.org 审核）：下载内容必须是真实图片。只信响应头
+        // Content-Type 会被骗——任意文件冒充 image/* 都能进媒体库。
+        // 改按字节实测：getimagesizefromstring() 验出真实 MIME，白名单
+        // 只放 jpeg/png/gif/webp；扩展名与入库 MIME 都以实测为准，
+        // 不再用响应头。SVG 等非光栅图直接拒（可内嵌脚本）。
+        $img_info = @getimagesizefromstring($file_data);
+        $allowed_mimes = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp'];
+        if (!$img_info || !isset($allowed_mimes[$img_info['mime']])) return ['error' => '下载内容不是有效图片'];
+        $detected_mime = $img_info['mime'];
+        $filename = 'sp_' . wp_date('YmdHis') . '_' . substr($img_hash, 0, 6) . '.' . $allowed_mimes[$detected_mime];
 
         // v2.2.9（WP.org 审核）：文件名哈希过滤器只在插件自己的图片
         // 本地化流程内生效（Skylaipr_Turbo_Mod::enable/disable_filename_hashing），
@@ -505,7 +507,7 @@ class Skylaipr_Content {
         if($upload['error']) return ['error' => '写入失败: ' . $upload['error']];
 
         $file_path = $upload['file'];
-        $mime = $content_type ?: 'image/jpeg';
+        $mime = $detected_mime;
 
         if($core->get_opt('spider_wm_enable')) $this->watermark($file_path);
 
@@ -1435,10 +1437,15 @@ class Skylaipr_Content {
     public function ajax_spider_single() {
         check_ajax_referer('skylaipr_ai_task_nonce');
         if(!current_user_can('edit_posts')) wp_send_json_error('权限不足');
+        // v2.2.11（WP.org 审核）：投稿者（Contributor）没有 upload_files
+        // 权限，绝不能经此入口把远程文件存进媒体库；同时 pid 必须是
+        // 当前用户能编辑的那篇文章，防越权写到别人文章上。
+        if(!current_user_can('upload_files')) wp_send_json_error('权限不足');
         // C-5：主开关关时编辑器单张同步也拒绝，并给明确原因。
         if (!Skylaipr_Core::instance()->get_opt('spider_enable', true)) wp_send_json_error($this->spider_disabled_message('同步图片'));
         $url = isset($_POST['url']) ? esc_url_raw(wp_unslash($_POST['url'])) : '';
         $pid = isset($_POST['pid']) ? intval( wp_unslash( $_POST['pid'] ) ) : 0;
+        if(!$pid || !current_user_can('edit_post', $pid)) wp_send_json_error('权限不足');
         if(!$url) wp_send_json_error('URL为空');
         // N-A2：手动单张同步同样遵守 spider_domains 排除（与自动同步一致）。
         if ($this->is_spider_excluded_url($url)) wp_send_json_error('该域名在排除列表中，不同步');
