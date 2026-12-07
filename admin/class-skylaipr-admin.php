@@ -1323,6 +1323,10 @@ class Skylaipr_Admin {
 
     private function render_field($key, $cfg, $val) {
         $type = $cfg['type'] ?? 'text';
+        // v2.2.12：get_opt() 对无默认值的设置项返回 null（从未保存过），
+        // null 进 esc_attr()/esc_textarea() 会触发 htmlspecialchars() 的
+        // Deprecated 警告；这里统一转为空字符串，其他逻辑不动。
+        if ($val === null) $val = '';
         
         switch ($type) {
             case 'password':
