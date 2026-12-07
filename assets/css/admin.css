@@ -26,16 +26,25 @@
 }
 
 /* ─── LAYOUT ─── */
+/* v2.2.12：顶边距原来是 -20px，整个 wrapper 向上爬 20px，盖住了 WordPress
+   在页面回调之前输出的核心提示条（update nag，如“WordPress 7.1.5 现在
+   可用”），提示条下半截被不透明的 wrapper 背景遮住，只剩一半字高。
+   改成 0：wrapper 从提示条下方开始，系统提示完整显示；左右 -20px 保留，
+   仍是全幅铺满。插件自己的头部（.sky-sidebar / .sky-brand）不受影响。 */
 .sky-wrapper {
     display: flex;
     min-height: 100vh;
     background: var(--sky-bg);
     font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     color: var(--sky-text-main);
-    margin: -20px -20px 0 -20px;
+    margin: 0 -20px 0 -20px;
 }
 
 /* ─── SIDEBAR ─── */
+/* v2.2.12：sticky 原来 top: 0，页面滚动后侧边栏顶端 32px 会滑进固定的
+   WordPress 管理员栏（桌面 32px）下方，品牌区被遮住——与 007 修的提示条
+   裁切是同类毛病。顶端留出 32px，高度同步扣掉 32px；≤782px 时侧边栏已
+   是 position: relative（见下方媒体查询），不受影响。 */
 .sky-sidebar {
     width: 280px;
     min-width: 280px;
@@ -44,8 +53,8 @@
     display: flex;
     flex-direction: column;
     position: sticky;
-    top: 0;
-    height: 100vh;
+    top: 32px;
+    height: calc(100vh - 32px);
     z-index: 10;
     transition: all 0.3s ease;
 }

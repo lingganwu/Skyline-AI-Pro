@@ -3,7 +3,7 @@
 Plugin Name: Skyline AI Pro
 Plugin URI: https://github.com/lingganwu/Skyline-AI-Pro
 Description: AI 运营中台：集成主流 AI 模型，提供访客聊天助手、AI 绘图、SEO 自动补全、图片同步与缓存优化。
-Version: 2.2.11
+Version: 2.2.12
 Requires at least: 5.8
 Requires PHP: 7.4
 Author:      LingGanWu
@@ -15,7 +15,7 @@ Text Domain: skyline-ai-pro
 
 if (!defined('ABSPATH')) exit;
 
-define('SKYLAIPR_VERSION', '2.2.11');
+define('SKYLAIPR_VERSION', '2.2.12');
 
 define('SKYLAIPR_PATH', plugin_dir_path(__FILE__));
 define('SKYLAIPR_URL', plugin_dir_url(__FILE__));
@@ -95,6 +95,10 @@ add_action('admin_enqueue_scripts', function($hook) {
             'test_nonce'       => wp_create_nonce('skylaipr_ai_test_nonce'),
             'prompt_nonce'     => wp_create_nonce('skylaipr_prompt_nonce'),
             'clear_logs_nonce' => wp_create_nonce('skylaipr_clear_logs_nonce'),
+            // v2.2.12：AI 绘图页的生图按钮调已有的 skylaipr_gen_img 端点，
+            // 它校验 skylaipr_ai_task_nonce——原来该 nonce 只在编辑器页本地化，
+            // 后台设置页没有，这里补上（只签发 nonce，不输出密钥）。
+            'task_nonce'       => wp_create_nonce('skylaipr_ai_task_nonce'),
         ]);
         // v2.2.9：原内联 JSON 数据块（id 为 sky-api-vendors）
         // 块里的供应商预设列表，改走本地化对象传入。

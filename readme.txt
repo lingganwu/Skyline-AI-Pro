@@ -4,7 +4,7 @@ Tags: ai, content-automation, seo, productivity, image-optimization
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.2.11
+Stable tag: 2.2.12
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -119,6 +119,12 @@ For help, please use the WordPress.org plugin support forum for Skyline AI Pro â
 You can also contact the author by email at admin@lgwu.net. Please include your WordPress version, PHP version, the plugin version, and the steps to reproduce any problem.
 
 == Changelog ==
+
+= 2.2.12 =
+* Fixed: "Sync images" in the editor no longer clears base64-embedded images (e.g. pasted screenshots) from the post content â€” previously every base64 image lost its src after a successful sync and was permanently lost when Gutenberg auto-saved; only the synced image's placeholder is now replaced.
+* Fixed: opening the admin AI Drawing page (?tab=image) no longer raises "Undefined array key image" and shows a real image-generation form instead of an empty page; unknown tab values now fall back to the dashboard.
+* Fixed: the admin sidebar no longer slides under the fixed WordPress admin bar when scrolling (it now leaves the 32px admin-bar offset); admin top WordPress core update notice is no longer clipped by the plugin layout (the wrapper's negative top margin overlapped it); update history now shows only the latest 6 entries, one sentence each; configured password fields show only the mask and unconfigured fields show only the placeholder, with empty submit still meaning "keep the current value".
+* Added: a dedicated AI Drawing admin page (?tab=image) with a prompt box and a generate button that uses the existing image-generation endpoint, showing the generated image and its URL.
 
 = 2.2.11 =
 * WordPress.org review remediation: the `skylaipr_spider_single` AJAX action now requires the `upload_files` capability and checks `edit_post` on the submitted post ID, so a Contributor can no longer save remote files into the media library or attach them to posts they cannot edit. Downloaded content is now verified as a real image by inspecting its bytes (JPEG, PNG, GIF and WebP only); the file extension and stored MIME type come from the detected image type instead of the response `Content-Type` header, so a non-image file served with a spoofed image content type is rejected.

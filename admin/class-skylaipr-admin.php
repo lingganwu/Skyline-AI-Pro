@@ -2,6 +2,12 @@
 if (!defined('ABSPATH')) exit;
 
 class Skylaipr_Admin {
+    // v2.2.12：密钥框“已配置”时只显示的掩码（8 个圆点，只是显示值，永不
+    // 是密钥原文）。render_field 已配置时把掩码写进 value（非空值会让浏览器
+    // 不渲染 placeholder），handle_settings 提交值等于掩码时按空值处理
+    // （留空提交仍表示不改原值）。真实密钥绝不进 DOM。
+    private const PASSWORD_MASK = '••••••••';
+
     private $core;
     
     public function __construct() {
@@ -137,8 +143,17 @@ class Skylaipr_Admin {
                             // 会提交空值；未勾选时字段禁用、键根本不提交，
                             // 不会误清）。其他密码字段仍是“空=不改”，因为
                             // 清空主密钥/OSS 密钥没有安全语义。
-                            if (trim((string)$posted[$key]) !== '') {
-                                $sanitized[$key] = sanitize_text_field($posted[$key]);
+                            // v2.2.12：提交值等于掩码（PASSWORD_MASK）时按
+                            // 空值处理——掩码只是“已配置”的显示值，不是新
+                            // 密钥，绝不能把它存进配置；勾选“更改”后 JS 已
+                            // 先清掉掩码，用户真正留空提交时仍走下面的旧语
+                            // 义（api_img_key 清空，其余不改）。
+                            $posted_pw = trim((string)$posted[$key]);
+                            if ($posted_pw === self::PASSWORD_MASK) {
+                                $posted_pw = '';
+                            }
+                            if ($posted_pw !== '') {
+                                $sanitized[$key] = sanitize_text_field($posted_pw);
                                 $wrote++;
                             } elseif ($key === 'api_img_key') {
                                 $sanitized[$key] = '';
@@ -248,7 +263,14 @@ class Skylaipr_Admin {
     }
 
     private function get_current_tab() {
-        return sanitize_key( wp_unslash( $_GET['tab'] ?? 'dashboard' ) );
+        // v2.2.12：原来直接返回 $_GET['tab']，任意值（如 image）都会透传；
+        // 未知 tab 走 render_settings_tab 时，$nav_items[$current_tab] 不存在，
+        // 在 2.2.11 的 906 行报 Warning: Undefined array key "image"，页面只剩
+        // 一个空设置网格、生图表单出不来。只认白名单里的 tab，其余一律回落
+        // 到数据看板——未知 tab 再也不会触发未定义键警告。
+        $tab = sanitize_key( wp_unslash( $_GET['tab'] ?? 'dashboard' ) );
+        $known = ['dashboard', 'ai', 'image', 'spider', 'oss', 'seo', 'speed', 'logs'];
+        return in_array($tab, $known, true) ? $tab : 'dashboard';
     }
 
     public function get_system_health() {
@@ -358,6 +380,11 @@ class Skylaipr_Admin {
         $nav_items = [
             'dashboard' => ['label' => '📊 数据看板', 'icon' => '📊'],
             'ai' => ['label' => '🤖 智能核心', 'icon' => '🤖'],
+            // v2.2.12：新增 AI 绘图页。原来没有 image tab，用户打开
+            // ?page=skylaipr-pro&tab=image 时只得到空设置网格 + 906 行警告；
+            // 现在该页有真正的生图表单（见 render_image_tab），调已有的
+            // skylaipr_gen_img 端点，不新增服务端接口。
+            'image' => ['label' => '🎨 AI 绘图', 'icon' => '🎨'],
             'spider' => ['label' => '🕸️ 内容同步', 'icon' => '🕸️'],
             'oss' => ['label' => '☁️ 云端存储', 'icon' => '☁️'],
             'seo' => ['label' => '🚀 搜索优化', 'icon' => '🚀'],
@@ -385,7 +412,7 @@ class Skylaipr_Admin {
                 </div>
                 <div class="sky-sidebar-footer">
                     <?php wp_nonce_field('skylaipr_save_action', 'skylaipr_nonce'); ?>
-                    <?php if (!in_array($current_tab, ['dashboard', 'logs'], true)): ?>
+                    <?php if (!in_array($current_tab, ['dashboard', 'logs', 'image'], true)): ?>
                     <button type="submit" name="skylaipr_save_settings" class="sky-save-btn">
                         💾 保存本页配置
                     </button>
@@ -406,6 +433,8 @@ class Skylaipr_Admin {
                     <?php $this->render_dashboard($health); ?>
                 <?php elseif ($current_tab === 'ai'): ?>
                     <?php $this->render_ai_tab($schema, $nav_items); ?>
+                <?php elseif ($current_tab === 'image'): ?>
+                    <?php $this->render_image_tab(); ?>
                 <?php elseif ($current_tab === 'logs'): ?>
                     <?php $this->render_logs_tab(); ?>
                 <?php else: ?>
@@ -608,22 +637,12 @@ class Skylaipr_Admin {
             <div class="sky-card">
                 <div class="sky-card-title">📜 更新历史</div>
                 <div style="font-size: 13px; color: var(--sky-text-muted); line-height: 1.8;">
-                                        <b>v2.2.10</b> - WordPress.org 第二轮审核整改：全部标识符统一换成超 4 字符唯一前缀 skylaipr_（PHP 函数/类、常量、AJAX 动作、选项/瞬态名、文章 meta、定时任务 hook、菜单 slug、脚本样式句柄与 JS 全局变量）；已装站升级时一次性迁移旧数据（选项值复制到新名、文章 meta 改键、清旧 hook 下排队的单次事件），插件 slug 与文本域不变；腾讯云条款/隐私链接换成公开文档地址；SVG 上传校验的标签模式改动态拼接，源码里不再出现 script/style 标签字面<br>
-                                        <b>v2.2.9</b> - WordPress.org 审核反馈整改：后台页面不再直接输出 &lt;script&gt;/&lt;style&gt;，全部改走 wp_enqueue_script/wp_enqueue_style 与 wp_localize_script；日志改存 wp-content/uploads/skyline-ai-pro/logs/，回收站改用 uploads/skyline-ai-pro/.trash；页面缓存缓冲正确闭合；文件名哈希仅在插件自己的图片本地化流程内生效；删冗余 media.php 加载与 load_plugin_textdomain() 调用；readme 补齐全部第三方服务披露，简短描述缩至 150 字符以内<br>
-<b>v2.2.8</b> - WordPress.org 自动检查整改：parse_url→wp_parse_url、rename→WP_Filesystem::move、unlink→wp_delete_file、date→wp_date、strip_tags→wp_strip_all_tags、文件系统调用走 WP_Filesystem、后台输出全转义、删弃用 wp_get_sites 回退；图片同步与 SEO 扫描/批量加约 20 秒时间预算断点续跑（分页扫描 500 篇/页、单篇截止点），不再报 HTTP 554 / 网络错误<br>
-                    <b>v2.2.7</b> - 全站 $_POST/$_GET 读取先 wp_unslash 再消毒（WordPress.org 合规，设置保存/聊天/模板/WebP 扫描/OSS 待删/图片同步/SEO 评分入口全覆盖）；补测试断言<br>
-                    <b>v2.2.6</b> - readme.txt 重写为英文（FAQ/截图/隐私披露/厂商 Terms/Support）；删除去水印功能；默认厂商改中性（留空自选，模型默认亦留空）；系统人设改通用版；插件头补 Plugin URI / Author URI；新增 GPL-2.0 LICENSE 文件<br>
-                    <b>v2.2.5</b> - 单站硬编码通用化（前台欢迎语/推荐问题、气泡提示、后台品牌不再写本站名称）；删除损坏的默认头像 robot.png；插件头补齐 WordPress.org 要求字段；COS SDK 缺失时友好提示不致命；卸载时清理插件数据<br>
-                    <b>v2.2.4</b> - AI 回复 Markdown 渲染（小标题、列表、代码块、链接）；系统人设改访客视角（接待来访的设计师、学生和景观爱好者，帮访客找站内资源，不提写文章/SEO/内容创作）<br>
-                    <b>v2.2.3</b> - 修复 WebP 扫描 HTTP 524（分页 + 20 秒预算 + 续扫）；模型厂商下拉改不入库的预设选择器；模板库可一键填入系统人设；手动清缓存与 OSS 失败重试/待删队列操作入口；SEO Meta 输出（默认关）；对话端点补 /v4 与 /v1/chat；蜘蛛主开关三路生效；定时任务回调提到主文件注册<br>
-                    <b>v2.2.2</b> - 修复批量卡片全瘫：admin.js 改页头加载（内联脚本调 SkyBatchRunner.create() 时驱动已定义）；批量/扫描失败文案带 HTTP 状态（403/504/500/断网可区分）；数据看板概览改成功能介绍，不再写当前厂商/模型名<br>
-                    <b>v2.2.1</b> - 批量进度实时显示（WebP/图片同步/SEO 共用组件，在途批次可见、停止立即生效）+ 失败/跳过逐篇给原因；敏感字段防浏览器自动填充（密码框默认禁用、生图密钥独立）；生图 API Key 独立（留空跟随主 Key）；Prompt 模板库移到聊天记录上方<br>
-                    <b>v2.2.0</b> - API 厂商预设下拉 + 模型联动（7 家 + 自定义，已存配置自动反推厂商）；前台聊天报错按原因区分（504 超时/403/60 秒超时/断网）<br>
-                    <b>v2.1.1</b> - 审核遗留小尾巴全修：预览防 XSS、手动同步补排除检查、英文 Slug 不带中文人设、每日上限按本地天重置、WebP 原图删失败可重试、生图端点安全默认值；重新保存复活已放弃的自动 SEO、接口报错带出真实 message<br>
-                    <b>v2.1.0</b> - 聊天面板美化 + WebP 转换 + 图片同步自动/手动切换 + 看板娘气泡重做；审核 61 项全修（wp-cron 饿死、保存假成功、API 错误统计、9 个摆设开关等）<br>
-                    <b>v2.0.0</b> - 旗舰级架构重建，引入企业级视觉语言<br>
-                    <b>v1.5.0</b> - 视觉架构升维，增强合规性<br>
-                    <b>v1.4.0</b> - 引入 Redis 缓存（私有直连客户端，不接管 WordPress 对象缓存）
+                    <b>v2.2.12</b> - 修复后台顶部系统提示被裁切、密钥框掩码与占位文字重叠两个显示问题，更新历史精简为最近 6 条。<br>
+                    <b>v2.2.11</b> - 蜘蛛单篇同步接口加权限校验，下载内容按字节验真图片。<br>
+                    <b>v2.2.10</b> - 全部标识符统一换成 skylaipr_ 唯一前缀，已装站一次性迁移旧数据。<br>
+                    <b>v2.2.9</b> - 后台不再输出内联脚本与样式，日志与回收站改存 uploads 目录。<br>
+                    <b>v2.2.8</b> - 文件操作与输出全走 WP_Filesystem 与转义，批量扫描加断点续跑。<br>
+                    <b>v2.2.7</b> - 全部 $_POST/$_GET 读取先 wp_unslash 再消毒，并补测试断言。
                 </div>
             </div>
         </div>
@@ -852,6 +871,43 @@ class Skylaipr_Admin {
         return wp_date('Y-m-d', filemtime($file));
     }
 
+    // v2.2.12：AI 绘图页。原来没有 image tab，打开 ?tab=image 只得到
+    // 空设置网格 + 906 行 Undefined array key 警告；现在该页有真正的
+    // 生图表单。生图走已有的 skylaipr_gen_img 端点（nonce + edit_posts
+    // 校验都在服务端），本页不新增接口、不碰密钥原文：只显示当前生图模型
+    // 与生效的生图根地址，密钥只显示“已配置/未配置”。生成按钮 type="button"
+    // 不提交外层设置表单；结果图用 JS 以 DOM 建 <img> 显示，不拼 HTML 字符串。
+    private function render_image_tab() {
+        $img_model = (string)$this->core->get_opt('image_model', '');
+        $img_base = method_exists($this->core, 'get_effective_img_base') ? (string)$this->core->get_effective_img_base() : '';
+        $has_key = method_exists($this->core, 'get_img_api_key') && $this->core->get_img_api_key() !== '';
+        ?>
+        <div class="sky-card">
+            <div class="sky-card-title">🎨 AI 绘图</div>
+            <p style="color: var(--sky-text-muted); font-size: 13px; margin: 0 0 12px;">
+                当前生图模型：<?php echo $img_model !== '' ? esc_html($img_model) : '未设置'; ?>
+                ；生图根地址：<?php echo $img_base !== '' ? esc_html($img_base) : '未配置'; ?>
+                ；生图密钥：<?php echo $has_key ? '已配置' : '未配置'; ?>
+                。模型、根地址与密钥在“智能核心”页设置；生图端点未配置时点生成会直接报错，不会偷偷发给别的厂商。
+            </p>
+            <div class="sky-field-input" style="width: 100%;">
+                <textarea id="sky-gen-prompt" rows="3" style="width: 100%;" placeholder="输入图片描述，例如：一只橘猫坐在窗台上，傍晚暖光"></textarea>
+            </div>
+            <div style="margin-top: 12px;">
+                <button type="button" class="button button-primary" onclick="SkylaiprAdmin.genImage(this)">🎨 生成图片</button>
+            </div>
+            <div id="sky-gen-status" style="color: var(--sky-text-muted); font-size: 13px; margin-top: 12px;"></div>
+            <div id="sky-gen-result" style="margin-top: 12px; display: none;">
+                <img id="sky-gen-img" alt="" style="max-width: 100%; border-radius: 8px; border: 1px solid var(--sky-border);">
+                <div style="margin-top: 8px; display: flex; gap: 8px; align-items: center;">
+                    <input type="text" id="sky-gen-url" readonly style="flex: 1; min-width: 0;" onclick="this.select();">
+                    <button type="button" class="button" onclick="SkylaiprAdmin.copyGenUrl(this)">复制链接</button>
+                </div>
+            </div>
+        </div>
+        <?php
+    }
+
     private function render_logs_tab() {
         $log_dir = Skylaipr_Core::log_dir();
         $log_files = glob($log_dir . '/skylaipr_ai*.log') ?: [];
@@ -903,7 +959,7 @@ class Skylaipr_Admin {
             ?>
                 <div class="sky-setting-block">
                     <div class="sky-setting-header">
-                        <?php echo $group['title'] !== null ? esc_html($group['title']) : '⚙️ ' . esc_html($nav_items[$current_tab]['label']); ?>
+                        <?php echo $group['title'] !== null ? esc_html($group['title']) : '⚙️ ' . esc_html($nav_items[$current_tab]['label'] ?? ''); ?>
                         <?php if ($current_tab === 'oss' && $group_index === 0): ?>
                             <button type="button" class="button button-primary" onclick="SkylaiprAdmin.testService('skylaipr_test_oss', this)">
                                 🔌 测试 OSS 连接
@@ -1297,9 +1353,21 @@ class Skylaipr_Admin {
                         $pw_configured = true;
                     }
                 }
+                // v2.2.12：已配置只显示掩码、未配置只显示占位文字，两者不再
+                // 叠在一起。已配置时 value 写掩码（非空值使浏览器不渲染
+                // placeholder）、不输出 placeholder 属性；未配置时 value 为
+                // 空、输出 placeholder。data-sky-mask / data-sky-placeholder
+                // 供“更改”勾选时 JS 切换：勾选清掩码、恢复占位文字；取消勾
+                // 选恢复掩码、去掉占位文字。五个密码框（API Key、生图 API
+                // Key、Access Key、Secret Key、Redis Password）都走这个分支，
+                // 改法一致；保存语义不变（见 handle_settings）。
+                $pw_masked = $pw_configured;
+                $pw_value_attr = $pw_masked ? (' value="' . esc_attr(self::PASSWORD_MASK) . '"') : ' value=""';
+                $pw_placeholder_attr = $pw_masked ? '' : (' placeholder="' . esc_attr($pw_placeholder) . '"');
+                $pw_mask_attr = $pw_masked ? ' data-sky-mask="1" data-sky-placeholder="' . esc_attr($pw_placeholder) . '"' : '';
                 echo '<div class="sky-field-input sky-password-wrap" style="width:100%;">';
-                echo '<label style="font-size: 12px; white-space: nowrap;"><input type="checkbox" onclick="var i=document.getElementById(\'sky-field-' . esc_attr($key) . '\');i.disabled=!this.checked;if(this.checked)i.focus();"> 更改</label>';
-                echo '<input class="sky-password-input" type="password" id="sky-field-' . esc_attr($key) . '" name="skylaipr_settings[' . esc_attr($key) . ']" value="" autocomplete="new-password" placeholder="' . esc_attr($pw_placeholder) . '" disabled>';
+                echo '<label style="font-size: 12px; white-space: nowrap;"><input type="checkbox" onclick="SkylaiprAdmin.togglePasswordChange(this, \'sky-field-' . esc_attr($key) . '\')"> 更改</label>';
+                echo '<input class="sky-password-input" type="password" id="sky-field-' . esc_attr($key) . '" name="skylaipr_settings[' . esc_attr($key) . ']"' . $pw_value_attr . ' autocomplete="new-password"' . $pw_placeholder_attr . $pw_mask_attr . ' disabled>';
                 echo '<button type="button" class="button sky-password-toggle" aria-label="显示密钥">👁 显示</button>';
                 echo '<span class="sky-status-badge' . ($pw_configured ? ' active' : '') . '">' . esc_html($pw_label) . '</span>';
                 echo '</div>';

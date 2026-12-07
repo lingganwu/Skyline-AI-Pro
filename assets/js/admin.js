@@ -312,6 +312,7 @@ window.SkylaiprAdmin = (function () {
     var TEST_NONCE = D.test_nonce || '';
     var PROMPT_NONCE = D.prompt_nonce || '';
     var CLEAR_LOGS_NONCE = D.clear_logs_nonce || '';
+    var TASK_NONCE = D.task_nonce || '';
     // skylaiprOssPost / 三张批量卡片用的 skylaipr_ajax_nonce 已由 WP 本地化
     // 为 skylaipr_ajax.nonce（同在 admin_enqueue_scripts 里挂出）。
     function ajaxNonce() {
@@ -509,9 +510,95 @@ window.SkylaiprAdmin = (function () {
         });
     }
 
+    // v2.2.12：密码框“更改”勾选切换。已配置字段（data-sky-mask="1"）初始
+    // 值是掩码、无 placeholder：勾选时先清掉掩码、恢复占位文字，用户直接
+    // 键入新值；取消勾选时恢复掩码、去掉占位文字并禁用（禁用字段不提交）。
+    // 掩码只是显示值（与 admin/class-skylaipr-admin.php 的 PASSWORD_MASK
+    // 同值），提交时 handle_settings 把它按空值处理，绝不存入库。
+    var PASSWORD_MASK = '••••••••';
+    function togglePasswordChange(checkbox, inputId) {
+        var input = document.getElementById(inputId);
+        if (!input) return;
+        var masked = input.getAttribute('data-sky-mask') === '1';
+        if (checkbox.checked) {
+            if (masked) {
+                input.value = '';
+                var ph = input.getAttribute('data-sky-placeholder') || '';
+                if (ph) input.setAttribute('placeholder', ph);
+            }
+            input.disabled = false;
+            input.focus();
+        } else {
+            if (masked) {
+                input.value = PASSWORD_MASK;
+                input.removeAttribute('placeholder');
+            }
+            input.disabled = true;
+        }
+    }
+
+    // v2.2.12：AI 绘图页的生成按钮。调已有的 skylaipr_gen_img 端点（与编辑器
+    // Copilot 的 genImg 同源），成功返回图片 URL 字符串。URL 先校验为 http(s)
+    // 且不含引号/尖括号/空白，再用 DOM 建 <img> 显示，不拼 HTML 字符串；
+    // 失败（端点未配置、Key 未配置、生图报错）直接显示服务端返回的错误文案。
+    function genImage(btn) {
+        var promptEl = document.getElementById('sky-gen-prompt');
+        var statusEl = document.getElementById('sky-gen-status');
+        var resultEl = document.getElementById('sky-gen-result');
+        var imgEl = document.getElementById('sky-gen-img');
+        var urlEl = document.getElementById('sky-gen-url');
+        var p = promptEl ? promptEl.value.replace(/^\s+|\s+$/g, '') : '';
+        if (!p) { if (statusEl) statusEl.textContent = '请先输入图片描述。'; return; }
+        if (btn) btn.disabled = true;
+        if (statusEl) statusEl.textContent = '⏳ 正在生成…';
+        if (resultEl) resultEl.style.display = 'none';
+        jQuery.post(AJAX_URL, {
+            action: 'skylaipr_gen_img',
+            prompt: p,
+            _ajax_nonce: TASK_NONCE
+        }, function(r) {
+            if (btn) btn.disabled = false;
+            if (r && r.success) {
+                var imgUrl = String(r.data || '');
+                if (!/^https?:\/\/[^"'<>\s]+$/i.test(imgUrl)) {
+                    if (statusEl) statusEl.textContent = '生图返回了无效的图片地址';
+                    return;
+                }
+                if (imgEl) imgEl.setAttribute('src', imgUrl);
+                if (urlEl) urlEl.value = imgUrl;
+                if (resultEl) resultEl.style.display = '';
+                if (statusEl) statusEl.textContent = '✅ 生成成功';
+            } else {
+                if (statusEl) statusEl.textContent = '❌ ' + ((r && r.data) || '生图失败');
+            }
+        }).fail(function(e) {
+            if (btn) btn.disabled = false;
+            if (statusEl) statusEl.textContent = '❌ 请求失败: ' + (e.statusText || '网络错误');
+        });
+    }
+
+    function copyGenUrl(btn) {
+        var urlEl = document.getElementById('sky-gen-url');
+        if (!urlEl || !urlEl.value) return;
+        urlEl.select();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(urlEl.value);
+        } else {
+            document.execCommand('copy');
+        }
+        if (btn) {
+            var orig = btn.textContent;
+            btn.textContent = '已复制';
+            setTimeout(function() { btn.textContent = orig; }, 1500);
+        }
+    }
+
     // 页面上的按钮 onclick 统一走这个命名空间。
     return {
         testService: testService,
+        genImage: genImage,
+        copyGenUrl: copyGenUrl,
+        togglePasswordChange: togglePasswordChange,
         skylaiprClearCache: skylaiprClearCache,
         skylaiprOssRetryFailed: skylaiprOssRetryFailed,
         skylaiprPurgeRetry: skylaiprPurgeRetry,

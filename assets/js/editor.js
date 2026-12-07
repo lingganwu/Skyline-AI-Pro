@@ -108,8 +108,11 @@ var skylaiprAjaxUrl = skylaiprEditorData.ajaxUrl || ((typeof ajaxurl !== 'undefi
                     try {
                         var currentContent = SkylaiprEditor.getContent();
                         currentContent = currentContent.split(item.holder).join(localUrl);
-                        currentContent = currentContent.replace(/src=["']data:image\/[^;]+;base64,[^"']*["']/g, '');
-                        currentContent = currentContent.replace(/src=["']\s*["']/g, '');
+                        // v2.2.12（P0-1）：删掉下面原来两行破坏性清理——它们会把
+                        // 正文里全部 base64 内嵌图（data:image/...;base64,...，
+                        // 如粘贴的截图）的 src 清空，Gutenberg 下 setContent 后
+                        // 500ms 自动保存即落库，截图永久丢失。base64 图从不参与
+                        // 同步（上面第 39 行已排除），只替换本次同步的占位符即可。
                         function escReg(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
                         var dsReg = new RegExp('data-src=["\']' + escReg(localUrl) + '["\']', 'g');
                         currentContent = currentContent.replace(dsReg, 'src="' + localUrl + '"');
