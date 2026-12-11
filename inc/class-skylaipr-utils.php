@@ -58,10 +58,11 @@ class Skylaipr_Utils {
 
     public static function create_backup() {
         $settings = get_option('skylaipr_ai_settings', []);
-        // 备份不存密钥：api_key / oss_ak / oss_sk / redis_auth 是明文凭据，
-        // 写进 skylaipr_backup_* option 会随数据库备份或 option 导出外泄。
-        // 备份里只记被剔除的键名（不记值）；用备份恢复后需在设置页重新填写这几项。
-        $sensitive_keys = ['api_key', 'oss_ak', 'oss_sk', 'redis_auth'];
+        // 备份不存密钥：api_key / oss_ak / oss_sk / redis_auth / api_img_key
+        // 是明文凭据，写进 skylaipr_backup_* option 会随数据库备份或 option
+        // 导出外泄。备份里只记被剔除的键名（不记值）；用备份恢复后需在设置页
+        // 重新填写这几项。
+        $sensitive_keys = ['api_key', 'oss_ak', 'oss_sk', 'redis_auth', 'api_img_key'];
         $removed_keys = [];
         if (is_array($settings)) {
             foreach ($sensitive_keys as $k) {
@@ -94,6 +95,25 @@ class Skylaipr_Utils {
             $wpdb->esc_like('skylaipr_backup_') . '%',
             $cutoff
         ));
+
+        // P1-2：顺带清理旧备份里残留的密钥。旧版 create_backup() 未剔除
+        // api_img_key，之前建的备份里可能还存着明文生图密钥；新建备份时
+        // 把历史备份里的敏感键一并剔掉（不删备份本身，用户回滚数据保留）。
+        $old_backups = $wpdb->get_col($wpdb->prepare(
+            "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s",
+            $wpdb->esc_like('skylaipr_backup_') . '%'
+        ));
+        if (is_array($old_backups)) {
+            foreach ($old_backups as $opt_name) {
+                $old = get_option($opt_name, null);
+                if (!is_array($old) || !isset($old['settings']) || !is_array($old['settings'])) continue;
+                $changed = false;
+                foreach ($sensitive_keys as $k) {
+                    if (array_key_exists($k, $old['settings'])) { unset($old['settings'][$k]); $changed = true; }
+                }
+                if ($changed) update_option($opt_name, $old, false);
+            }
+        }
 
         update_option('skylaipr_backup_' . gmdate('Ymd_His'), $backup_data, false);
         return true;

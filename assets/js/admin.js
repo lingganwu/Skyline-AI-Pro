@@ -456,7 +456,7 @@ window.SkylaiprAdmin = (function () {
                     let tpl = p.template || '';
                     let preview = tpl.length > 100 ? tpl.substring(0, 100) + '...' : tpl;
                     let safeId = skylaiprEscapeHtml(id).replace(/'/g, "\\'");
-                    html += `<tr><td>${skylaiprEscapeHtml(p.name)}</td><td style="max-width:400px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${skylaiprEscapeHtml(preview)}</td><td><button class="button button-small" onclick="SkylaiprAdmin.skylaiprUsePrompt('${safeId}')">填入系统人设</button> <button class="button button-small" onclick="SkylaiprAdmin.deletePrompt('${safeId}')">删除</button></td></tr>`;
+                    html += `<tr><td>${skylaiprEscapeHtml(p.name)}</td><td style="max-width:400px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${skylaiprEscapeHtml(preview)}</td><td><button type="button" class="button button-small" onclick="SkylaiprAdmin.skylaiprUsePrompt('${safeId}')">填入系统人设</button> <button type="button" class="button button-small" onclick="SkylaiprAdmin.deletePrompt('${safeId}')">删除</button></td></tr>`;
                 });
                 html += '</tbody></table>';
                 jQuery('#sky-prompt-list').html(html);

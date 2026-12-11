@@ -5,6 +5,10 @@ class Skylaipr_Content {
     // M5：爬虫下载单张图片的大小上限（10MB）。超过直接拒绝，不读进内存。
     private const SPIDER_MAX_IMAGE_BYTES = 10485760;
 
+    // P1-7：本请求内校验通过的主机 → 公网 IP 列表（validate_remote_host()
+    // 存入），供 curl_pin_resolve() 绑定 CURLOPT_RESOLVE，防 DNS 重绑定。
+    private $validated_ips = [];
+
     // C1/S1 批量：每批篇数与单次 AJAX 请求的墙钟预算（与 WebP 批量同款：
     // 数量由服务端定死、不信任客户端，超时前停下、剩下的 ID 客户端下一
     // 批重发）。C1 每批 5 篇（单篇最多同步 spider_max_img 张图，耗时比
@@ -115,15 +119,32 @@ class Skylaipr_Content {
     // 切分后替换：只在标签外的纯文本段里替换，且跳过已在 <a>…</a> 内的
     // 文本，避免产出 <a><a> 嵌套链接（旧 lookahead 正则的毛病）。
     private function link_keyword_in_parts(array $parts, $kw, $url) {
-        $in_a = false;
+        // P0-2：禁入标签栈。a、pre、code、script、style、textarea、button、
+        // h1–h6 内的文本不做内链（否则会破坏代码片段、内联脚本与标题结构）。
+        // 用栈计数处理嵌套与未闭合标签；自闭合标签不进栈。
+        $forbidden = ['a', 'pre', 'code', 'script', 'style', 'textarea', 'button', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+        $stack = [];
         foreach ($parts as $i => $part) {
             if ($part === '') continue;
             if ($part[0] === '<') {
-                if (preg_match('#^<\s*a[\s>]#i', $part)) $in_a = true;
-                elseif (preg_match('#^<\s*/\s*a\s*>#i', $part)) $in_a = false;
+                // 结束标签：找到栈中最后一个同名元素，截断到它之前（容错未闭合嵌套）。
+                if (preg_match('#^<\s*/\s*([a-z][a-z0-9]*)\s*>#i', $part, $m)) {
+                    $tag = strtolower($m[1]);
+                    for ($j = count($stack) - 1; $j >= 0; $j--) {
+                        if ($stack[$j] === $tag) { $stack = array_slice($stack, 0, $j); break; }
+                    }
+                    continue;
+                }
+                // 自闭合标签不进栈。
+                if (preg_match('#/\s*>$#', $part)) continue;
+                // 开始标签：禁入标签进栈。
+                if (preg_match('#^<\s*([a-z][a-z0-9]*)[\s>]#i', $part, $m)) {
+                    $tag = strtolower($m[1]);
+                    if (in_array($tag, $forbidden, true)) $stack[] = $tag;
+                }
                 continue;
             }
-            if ($in_a) continue;
+            if (!empty($stack)) continue;
             if (mb_stripos($part, $kw) === false) continue;
             // M14①：/i 大小写不敏感查找 + preg_replace_callback 保留原文
             // 大小写（链接文字用原文匹配到的写法，不用关键词的写法）；
@@ -138,7 +159,16 @@ class Skylaipr_Content {
                 1
             );
             if ($new !== null && $new !== $part) {
-                $parts[$i] = $new;
+                // P0-2：替换后立即对新串重新按 HTML 标签切分并拼回 parts。
+                // 否则新插的 <a> 标签会留在纯文本段里，下一轮关键词循环时
+                // 状态机看不到它，关键词命中 href/title 属性字符后会往属性
+                // 内再塞一层 <a>，HTML 破损。
+                $re = preg_split('/(<[^>]+>)/u', $new, -1, PREG_SPLIT_DELIM_CAPTURE);
+                if (is_array($re)) {
+                    array_splice($parts, $i, 1, $re);
+                } else {
+                    $parts[$i] = $new;
+                }
                 return [$parts, 1];
             }
             break; // 每个关键词最多替换 1 处（与旧行为一致）
@@ -197,6 +227,16 @@ class Skylaipr_Content {
     private function validate_remote_host($url) {
         $parsed = wp_parse_url($url);
         if (!$parsed || empty($parsed['host'])) return '无效的URL格式';
+        // P1-7：初次校验强制 http/https 协议与 80/443 端口。之前只校验主机
+        // IP，不校验协议与端口，http://内网:6379 这类地址能直接探测 Redis 等
+        // 内网服务端口；非 http(s) 或非标准端口一律拒绝。
+        $scheme = isset($parsed['scheme']) ? strtolower($parsed['scheme']) : '';
+        if ($scheme !== 'http' && $scheme !== 'https') return '只允许 http/https 协议';
+        $port = isset($parsed['port']) ? (int)$parsed['port'] : null;
+        if ($port !== null) {
+            $want = ($scheme === 'https') ? 443 : 80;
+            if ($port !== $want) return '只允许 80/443 端口';
+        }
         $host = strtolower($parsed['host']);
 
         // 目标本身就是 IP 字面量时直接校验
@@ -220,7 +260,30 @@ class Skylaipr_Content {
         foreach ($ips as $ip) {
             if (!$this->is_public_ip($ip)) return '不允许访问内部网络地址';
         }
+        // P1-7：校验通过，把解析出的公网 IP 存下来，供 CURLOPT_RESOLVE
+        // 绑定（防校验与实际请求之间 DNS 重绑定到内网 IP）。
+        $this->validated_ips[$host] = array_values(array_unique($ips));
         return null;
+    }
+
+    // P1-7：http_api_curl 过滤器——把已校验的主机绑定到校验时的 IP。
+    // WordPress 调 curl 时传 ($handle, $r, $url)；按 URL 取出主机与端口，
+    // 用 validate_remote_host() 存下的公网 IP 生成 CURLOPT_RESOLVE 条目，
+    // 让 curl 不再重新解析 DNS（堵住校验与请求之间的重绑定窗口）。
+    // 只对本请求内校验过的主机生效，其他主机原样放行。
+    public function curl_pin_resolve($handle, $r = null, $url = '') {
+        if (!is_string($url) || $url === '') return $handle;
+        $parsed = wp_parse_url($url);
+        if (!$parsed || empty($parsed['host'])) return $handle;
+        $host = strtolower($parsed['host']);
+        if (empty($this->validated_ips[$host])) return $handle;
+        $scheme = isset($parsed['scheme']) ? strtolower($parsed['scheme']) : 'https';
+        $port = isset($parsed['port']) ? (int)$parsed['port'] : (($scheme === 'https') ? 443 : 80);
+        $ips = implode(',', $this->validated_ips[$host]);
+        if (function_exists('curl_setopt')) {
+            @curl_setopt($handle, CURLOPT_RESOLVE, ["{$host}:{$port}:{$ips}"]);
+        }
+        return $handle;
     }
 
     // DNS 查询的可替身入口：生产走 dns_get_record；测试用子类覆盖本
@@ -409,10 +472,18 @@ class Skylaipr_Content {
         $err = $this->validate_remote_host($url);
         if ($err) return ['error' => $err];
 
+        // P1-7：挂上 CURLOPT_RESOLVE 绑定。本请求内每次 curl 发起前，
+        // curl_pin_resolve() 按 URL 把主机钉到 validate_remote_host()
+        // 校验过的公网 IP，不再重新解析 DNS，堵住校验与请求之间的重绑定窗口。
+        // 只对本请求内校验过的主机生效；过滤器随请求结束失效，不影响其他请求。
+        add_filter('http_api_curl', [$this, 'curl_pin_resolve'], 10, 3);
+
         $args = [
             'timeout' => 25,
             'sslverify' => $core->get_opt('spider_ssl_verify', true),
             'redirection' => 0, // 不自动跟随重定向，改为下面手动处理，每跳都重新校验目标 IP
+            // P1-7：限制响应体大小（流式与非流式都生效），防超大响应撑爆内存。
+            'limit_response_size' => self::SPIDER_MAX_IMAGE_BYTES,
             'user-agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         ];
 
@@ -985,6 +1056,44 @@ class Skylaipr_Content {
     // 保存/定时触发的调用保持默认 true；S1 批量调用传 false——批量
     // 是只跑缺项的，失败后约一次“全量”重试会把已有好 slug 也重算掉，
     // 违背“已有项不重算”；失败的篇留在批量结果里由用户决定是否重跑。
+    // P1-6：润色分段——按段落边界切块。先按双换行（\n\n）切段，再把段累积
+    // 成每块 ≤ $max_len 的块；单个段超长时按句号/感叹号/问号/分号断句，
+    // 仍超长才硬切（极端单段长文才走到这步）。保证不从 HTML 标签中间切断。
+    private function split_polish_chunks($content, $max_len = 3000) {
+        $content = (string)$content;
+        if (mb_strlen($content) <= $max_len) return [$content];
+        // 按双换行切段（保留分隔符，拼接后还原）。
+        $paras = preg_split('/(\n\s*\n)/u', $content, -1, PREG_SPLIT_DELIM_CAPTURE);
+        if (!is_array($paras) || empty($paras)) return [$content];
+        $chunks = [];
+        $cur = '';
+        foreach ($paras as $p) {
+            if ($p === '') continue;
+            // 段本身超长：按句末标点断句再累积。
+            if (mb_strlen($p) > $max_len) {
+                $subs = preg_split('/(?<=[。！？；!?\n])\s*/u', $p, -1, PREG_SPLIT_NO_EMPTY);
+                if (!is_array($subs)) $subs = [$p];
+                foreach ($subs as $s) {
+                    if (mb_strlen($s) > $max_len) {
+                        // 单句仍超长：硬切（极端情况）。
+                        if ($cur !== '') { $chunks[] = $cur; $cur = ''; }
+                        for ($o = 0; $o < mb_strlen($s); $o += $max_len) {
+                            $chunks[] = mb_substr($s, $o, $max_len);
+                        }
+                        continue;
+                    }
+                    if ($cur !== '' && mb_strlen($cur) + mb_strlen($s) > $max_len) { $chunks[] = $cur; $cur = ''; }
+                    $cur .= $s;
+                }
+                continue;
+            }
+            if ($cur !== '' && mb_strlen($cur) + mb_strlen($p) > $max_len) { $chunks[] = $cur; $cur = ''; }
+            $cur .= $p;
+        }
+        if ($cur !== '') $chunks[] = $cur;
+        return !empty($chunks) ? $chunks : [$content];
+    }
+
     public function auto_seo_meta($pid, $only = null, $reschedule_on_fail = true) {
         $post = get_post($pid);
         if (!$post) return null;
@@ -1045,8 +1154,21 @@ class Skylaipr_Content {
                 $core->log("AI 润色已跳过 [$pid]：正文含 Gutenberg 区块标记，全文替换会抹掉区块结构", 'info', 'SEO');
             }
 
+            // P1-6：检测正文是否含 HTML 标签。经典编辑器/导入的 HTML 文章
+            // （含刚本地化完 img 的文章）若用裸 Markdown 提示词，AI 返回的
+            // 纯 Markdown 写回后会抹掉 HTML 结构（段落、图片、链接）。含 HTML
+            // 时改用“保持原 HTML 结构”的提示词，要求只改文字、不动标签；
+            // 分段时按段落边界（双换行）切块，不用 3000 字硬切（硬切会截断标签）。
+            $has_html = preg_match('/<(p|div|img|a|h[1-6]|ul|ol|li|table|blockquote|span|strong|em|br|hr|figure|figcaption)[\s>\/]/i', $full_content) === 1;
+            $polish_prompt = function ($text) use ($has_html) {
+                if ($has_html) {
+                    return "请修正以下文章内容的错别字、标点符号错误和语病，保持原意不变。原文是 HTML 格式，请只修改文字内容，保持所有 HTML 标签、属性与结构完全不变，直接返回修正后的 HTML 内容，不要返回 Markdown：\n\n" . $text;
+                }
+                return "请修正以下文章内容的错别字、标点符号错误和语病，保持原意不变，直接返回修正后的 Markdown 内容：\n\n" . $text;
+            };
+
             if (!$skip_polish_blocks && $content_len <= 3000) {
-                $prompt = "请修正以下文章内容的错别字、标点符号错误和语病，保持原意不变，直接返回修正后的 Markdown 内容：\n\n" . $full_content;
+                $prompt = $polish_prompt($full_content);
                 $any_attempted = true;
                 $res = $core->call_api([['role'=>'user', 'content'=>$prompt]]);
                 // R2：失败的标志是 WP_Error，不再全文搜 "Error"——含 Error 一词
@@ -1054,16 +1176,14 @@ class Skylaipr_Content {
                 if ($res && !is_wp_error($res) && strlen($res) > 100) $polished = $res;
                 else $failed['polish'] = $failed_reason($res, 'AI 返回的润色结果过短或为空');
             } elseif (!$skip_polish_blocks) {
-                // 全文超过 3000 字：按 3000 字分段润色，全部成功才拼接替换；
+                // 全文超过 3000 字：按段落边界分段润色，全部成功才拼接替换；
                 // 任一段失败则不替换正文（只记日志），避免用半截结果覆盖全文。
-                $chunks = [];
-                for ($offset = 0; $offset < $content_len; $offset += 3000) {
-                    $chunks[] = mb_substr($full_content, $offset, 3000);
-                }
+                // P1-6：按段落边界（双换行）切块，不用 3000 字硬切（硬切会截断 HTML 标签）。
+                $chunks = $this->split_polish_chunks($full_content, 3000);
                 $polished_parts = [];
                 $polish_failed = false;
                 foreach ($chunks as $chunk) {
-                    $prompt = "请修正以下文章内容的错别字、标点符号错误和语病，保持原意不变，直接返回修正后的 Markdown 内容：\n\n" . $chunk;
+                    $prompt = $polish_prompt($chunk);
                     $any_attempted = true;
                     $part = $core->call_api([['role'=>'user', 'content'=>$prompt]]);
                     if (!$part || is_wp_error($part) || strlen($part) < 10) { $polish_failed = true; $failed['polish'] = $failed_reason($part, 'AI 返回的分段润色结果过短或为空'); break; }

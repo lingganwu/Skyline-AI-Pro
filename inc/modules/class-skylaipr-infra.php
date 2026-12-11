@@ -230,7 +230,7 @@ class Skylaipr_Infra {
     public function cache_get($key, $fallback = null, $ttl = 3600, $track = true) {
         if ($this->redis) {
             $val = $this->redis_safe(function ($redis) use ($key) {
-                return $redis->get('sky:' . $key);
+                return $redis->get('sky:cache:' . $key);
             });
             if ($val !== false && $val !== null) {
                 // 命中埋点：页面缓存、call_api、get_opt 都走 cache_get，
@@ -249,7 +249,7 @@ class Skylaipr_Infra {
             // redis_safe() 把整站 Redis 连接置 null（见 cache_set 注释）。
             if ($this->redis && (int)$ttl > 0) {
                 $this->redis_safe(function ($redis) use ($key, $val, $ttl) {
-                    $redis->setex('sky:' . $key, $ttl, $this->cache_encode($val));
+                    $redis->setex('sky:cache:' . $key, $ttl, $this->cache_encode($val));
                 });
             }
             return $val;
@@ -266,7 +266,7 @@ class Skylaipr_Infra {
         if ($ttl <= 0) return;
         if ($this->redis) {
             $this->redis_safe(function ($redis) use ($key, $val, $ttl) {
-                $redis->setex('sky:' . $key, $ttl, $this->cache_encode($val));
+                $redis->setex('sky:cache:' . $key, $ttl, $this->cache_encode($val));
             });
         }
     }
@@ -274,7 +274,7 @@ class Skylaipr_Infra {
     public function cache_del($key) {
         if ($this->redis) {
             $this->redis_safe(function ($redis) use ($key) {
-                $redis->del('sky:' . $key);
+                $redis->del('sky:cache:' . $key);
             });
         }
     }
@@ -283,11 +283,13 @@ class Skylaipr_Infra {
     // （KEYS 会阻塞整个 Redis，站上 2 核机扛不住）。
     // v2.2.3（P-6）：返回 redis_safe() 的结果——true 表示已执行清理，
     // null 表示 Redis 不可用（未连接或中途断开），供手动清缓存入口
-    // 区分“已清”与“未清”，不静默成功。空前缀对应模式 'sky:*'（清
-    // 全部 Skyline 键），调用方只传 '' 或 'page_' 两种前缀。
+    // 区分“已清”与“未清”，不静默成功。P1-3：缓存键统一收敛到
+    // sky:cache: 前缀；空前缀对应模式 'sky:cache:*'（只清缓存），
+    // 不再误删 sky:stats:（累计统计）、sky:lock:（运行锁）与
+    // sky:chat_rate_*:（聊天限流桶）。调用方只传 '' 或 'page_' 两种前缀。
     public function cache_del_prefix($prefix) {
         return $this->redis_safe(function ($redis) use ($prefix) {
-            $pattern = 'sky:' . $prefix . '*';
+            $pattern = 'sky:cache:' . $prefix . '*';
             $it = null;
             do {
                 $keys = $redis->scan($it, $pattern, 100);
@@ -327,6 +329,19 @@ class Skylaipr_Redis_Mod {
         $core = Skylaipr_Core::instance();
 
         if(!$core->get_opt('redis_enable') || is_user_logged_in() || is_admin() || ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') return;
+
+        // P0-4：带私密 Cookie 的请求不进页面缓存。wp-postpass_（加密文章
+        // 解锁）、comment_author_（评论者姓名/邮箱回显、待审评论）、
+        // wordpress_logged_in_、woocommerce_ 都会让同一 URL 输出不同私密
+        // 内容；若缓存未命中写入公共 Redis，10 分钟内会串给所有访客。
+        if (!empty($_COOKIE) && is_array($_COOKIE)) {
+            foreach (array_keys($_COOKIE) as $cname) {
+                if (strpos($cname, 'wp-postpass_') === 0 || strpos($cname, 'comment_author_') === 0
+                    || strpos($cname, 'wordpress_logged_in_') === 0 || strpos($cname, 'woocommerce_') === 0) {
+                    return;
+                }
+            }
+        }
 
         // v2.2.10（审核第 5 项）：REQUEST_URI 进缓存键前先清理（esc_url_raw），再进白名单过滤与 md5（见 page_cache_key）。
         $uri = isset($_SERVER['REQUEST_URI']) ? esc_url_raw(wp_unslash($_SERVER['REQUEST_URI'])) : '/';
@@ -444,7 +459,10 @@ class Skylaipr_Redis_Mod {
             ksort($query);
         }
         $cache_uri = $path . (!empty($query) ? '?' . http_build_query($query) : '');
-        return 'page_' . md5(home_url($cache_uri));
+        // P0-4：移动端与桌面端分桶。子比主题按 UA 输出不同 DOM，同一缓存键
+        // 会串页；wp_is_mobile() 存在时按其结果分桶。
+        $device = (function_exists('wp_is_mobile') && wp_is_mobile()) ? 'm' : 'd';
+        return 'page_' . md5(home_url($cache_uri)) . '_' . $device;
     }
 
     // 命中时恢复当初缓存的状态码和 Content-Type（旧版只 echo、不恢复，
@@ -619,6 +637,9 @@ class Skylaipr_Turbo_Mod {
 
     public function allow_svg_mime($mimes) {
         if (!Skylaipr_Core::instance()->get_opt('turbo_allow_svg')) return $mimes;
+        // P0-3：SVG 是可执行 XML，只放行给有 unfiltered_html 能力的高权限
+        // 角色（管理员/编辑）；普通作者开开关也传不上同源 SVG。
+        if (!current_user_can('unfiltered_html')) return $mimes;
         $mimes['svg'] = 'image/svg+xml';
         return $mimes;
     }
@@ -629,67 +650,117 @@ class Skylaipr_Turbo_Mod {
         if (!empty($data['ext']) && !empty($data['type'])) return $data;
         if (strtolower(pathinfo($filename, PATHINFO_EXTENSION)) !== 'svg') return $data;
         if (!Skylaipr_Core::instance()->get_opt('turbo_allow_svg')) return $data;
+        // P0-3：与 allow_svg_mime 同步，未授 unfiltered_html 不认 SVG 类型。
+        if (!current_user_can('unfiltered_html')) return $data;
         $data['ext'] = 'svg';
         $data['type'] = 'image/svg+xml';
         return $data;
     }
 
     // SVG 安全消毒：SVG 是 XML，可能内嵌脚本、事件处理器、外部引用。
-    // 这是正则级检查（非完整清洗器，见注释），能挡住常见攻击面；
-    // 需要更严格清洗时请引入 enshrined/svg-sanitize 之类的专用库。
+    // P0-3：不再依赖黑名单正则（带命名空间前缀的 <x:script>、UTF-16 BOM
+    // 编码、href 里夹控制字符的 javascript: 都能绕过正则）。改为
+    // DOMDocument 遍历：元素按 localName 白名单、属性按白名单校验，
+    // 非 UTF-8 直接拒绝，解析时禁网（LIBXML_NONET）防 XXE/外部实体。
     public function sanitize_svg_upload($file) {
         if (!Skylaipr_Core::instance()->get_opt('turbo_allow_svg')) return $file;
         if (strtolower(pathinfo($file['name'], PATHINFO_EXTENSION)) !== 'svg') return $file;
+        // P0-3：消毒器本身也强制 unfiltered_html，mime 关卡被绕过也拦得住。
+        if (!current_user_can('unfiltered_html')) {
+            $file['error'] = '无权上传 SVG 文件';
+            return $file;
+        }
         $content = @file_get_contents($file['tmp_name']);
         if ($content === false) {
             $file['error'] = '无法读取 SVG 文件';
             return $file;
         }
-        // R26：先做实体解码再匹配——否则 &#106;avascript:（实体编码的 j）
-        // 会绕过正则，浏览器解析后仍还原为 javascript:。循环解码最多 3 遍，
-        // 防双重编码；原始内容与解码后内容都要过一遍正则。
-        $decoded = $content;
-        for ($i = 0; $i < 3; $i++) {
-            $next = html_entity_decode($decoded, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-            if ($next === $decoded) break;
-            $decoded = $next;
+        // P0-3：拒绝非 UTF-8 编码。UTF-16 BOM（FF FE / FE FF）开头的
+        // 文件会被浏览器按 UTF-16 解析，正则看不到其中的脚本；只接受 UTF-8。
+        if (substr($content, 0, 2) === "\xFF\xFE" || substr($content, 0, 2) === "\xFE\xFF") {
+            $file['error'] = 'SVG 文件编码不受支持（仅接受 UTF-8）';
+            return $file;
         }
-        // L31：再去掉 Tab/换行/回车做一份“去空白版”一起校验——浏览器按
-        // WHATWG URL 规范会去掉 URL 中的 Tab/换行后还原，java<TAB>script:
-        // 这类写法否则会绕过下面的 javascript: 正则。
-        $scrubbed = str_replace(["\t", "\n", "\r"], '', $content);
-        $scrubbed_decoded = str_replace(["\t", "\n", "\r"], '', $decoded);
-        // v2.2.10（WP.org 第二轮审核）：含标签名的模式用拼接构造，不在源码里
-        // 写出 '<tag' 字面——否则会被自动化检查误判为输出 script/style 标签；
-        // 运行时拼出的正则与原来完全一致，校验行为不变。
-        $lt = chr(60); // '<'
-        $dangerous = [
-            '/' . $lt . '\s*script/i',                                    // 内嵌脚本
-            '/' . $lt . '\s*(iframe|object|embed|form|foreignObject|animate|set|handler)/i',
-            '/\son\w+\s*=/i',                                             // 事件处理器
-            '/javascript\s*:/i',                                          // JS 伪协议
-            '/<\s*!\s*ENTITY/i',                                          // XXE 实体声明
-            '/href\s*=\s*["\']\s*(javascript|data\s*:)/i',                // 危险 href
-            '/' . $lt . '\s*style/i',                                     // style 标签可 @import 外部样式表
-            '/@import/i',                                                 // CSS @import 外部资源
-            // L31：use/image 标签的外部 href（http(s) 与协议相对 URL）会加载
-            // 外链资源/被追踪；内部片段引用（#id）与 xlink:href 同理检查。
-            // 只禁外部地址，不禁 # 开头的内部引用。
-            '/' . $lt . '\s*(use|image)\b[^>]*?(?:xlink:)?href\s*=\s*["\']\s*(?:https?:)?\/\//i',
-            // L31：style 属性里的 url(...) 同样可拉外部资源。
-            '/\bstyle\s*=\s*["\'][^"\']*url\s*\(/i',
-        ];
-        foreach ($dangerous as $pattern) {
-            if (preg_match($pattern, $content) || preg_match($pattern, $decoded)
-                || preg_match($pattern, $scrubbed) || preg_match($pattern, $scrubbed_decoded)) {
-                $file['error'] = 'SVG 文件含有不安全内容，已拒绝上传';
-                return $file;
-            }
+        if (function_exists('mb_check_encoding') && !mb_check_encoding($content, 'UTF-8')) {
+            $file['error'] = 'SVG 文件编码不受支持（仅接受 UTF-8）';
+            return $file;
         }
-        $xml = @simplexml_load_string($content);
-        if ($xml === false || strtolower($xml->getName()) !== 'svg') {
+        $prev = libxml_use_internal_errors(true);
+        $dom = new DOMDocument();
+        $loaded = $dom->loadXML($content, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING | LIBXML_COMPACT);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
+        if (!$loaded || !$dom->documentElement || strtolower($dom->documentElement->localName) !== 'svg') {
             $file['error'] = 'SVG 文件格式无效';
             return $file;
+        }
+        // 元素白名单（按 localName，不含命名空间前缀照样能认出 script）。
+        $allowed_elements = array(
+            'svg', 'a', 'circle', 'clipPath', 'defs', 'desc', 'ellipse', 'feBlend',
+            'feColorMatrix', 'feComponentTransfer', 'feComposite', 'feConvolveMatrix',
+            'feDiffuseLighting', 'feDisplacementMap', 'feDistantLight', 'feDropShadow',
+            'feFlood', 'feFuncA', 'feFuncB', 'feFuncG', 'feFuncR', 'feGaussianBlur',
+            'feMerge', 'feMergeNode', 'feMorphology', 'feOffset', 'fePointLight',
+            'feSpecularLighting', 'feSpotLight', 'feTile', 'feTurbulence', 'filter',
+            'g', 'image', 'line', 'linearGradient', 'marker', 'mask', 'metadata',
+            'path', 'pattern', 'polygon', 'polyline', 'radialGradient', 'rect',
+            'stop', 'switch', 'symbol', 'text', 'textPath', 'title', 'tspan', 'use', 'view',
+        );
+        // 属性白名单（按 localName）。不含 on* 事件处理器、不含 style（行内
+        // 样式可藏 url()/expression），href 另按值校验。
+        $allowed_attrs = array(
+            'id', 'class', 'x', 'y', 'width', 'height', 'cx', 'cy', 'r', 'rx', 'ry',
+            'x1', 'y1', 'x2', 'y2', 'd', 'points', 'viewBox', 'preserveAspectRatio',
+            'transform', 'gradientTransform', 'patternTransform', 'gradientUnits',
+            'patternUnits', 'patternContentUnits', 'spreadMethod', 'offset',
+            'stop-color', 'stop-opacity', 'fill', 'fill-opacity', 'fill-rule',
+            'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin',
+            'stroke-dasharray', 'stroke-dashoffset', 'stroke-opacity', 'opacity',
+            'color', 'flood-color', 'flood-opacity', 'lighting-color',
+            'font-family', 'font-size', 'font-weight', 'font-style', 'text-anchor',
+            'clip-path', 'clip-rule', 'mask', 'filter', 'href', 'target',
+            'marker-start', 'marker-mid', 'marker-end', 'markerWidth', 'markerHeight',
+            'refX', 'refY', 'orient', 'stdDeviation', 'flood-color', 'in', 'in2',
+            'result', 'mode', 'operator', 'k1', 'k2', 'k3', 'k4', 'surfaceScale',
+            'specularConstant', 'specularExponent', 'azimuth', 'elevation',
+            'baseFrequency', 'numOctaves', 'seed', 'scale', 'xChannelSelector',
+            'yChannelSelector', 'pathLength', 'lengthAdjust', 'method', 'spacing',
+            'side', 'startOffset', 'rotate', 'textLength', 'dx', 'dy',
+        );
+        $els = $dom->getElementsByTagName('*');
+        foreach ($els as $el) {
+            $tag = strtolower($el->localName);
+            if (!in_array($tag, $allowed_elements, true)) {
+                $file['error'] = 'SVG 文件含有不允许的元素：' . $tag;
+                return $file;
+            }
+            if ($el->hasAttributes()) {
+                foreach ($el->attributes as $attr) {
+                    $aname = strtolower($attr->localName);
+                    if (!in_array($aname, $allowed_attrs, true)) {
+                        $file['error'] = 'SVG 文件含有不允许的属性：' . $aname;
+                        return $file;
+                    }
+                    $aval = $attr->value;
+                    // href 只允许 # 片段引用；javascript:/data:/vbscript: 与
+                    // 外部 http(s) 引用一律拒绝（防脚本与外链追踪）。
+                    if ($aname === 'href') {
+                        $v = trim($aval);
+                        if ($v !== '' && $v[0] !== '#') {
+                            $file['error'] = 'SVG 文件含有不允许的外部引用';
+                            return $file;
+                        }
+                    }
+                    // 属性值里夹控制字符/实体的 javascript: 之类，解码后仍能
+                    // 被浏览器执行；值里出现危险协议关键字直接拒绝。
+                    $vnorm = strtolower(preg_replace('/[\x00-\x20]+/', '', html_entity_decode($aval, ENT_QUOTES | ENT_HTML5, 'UTF-8')));
+                    if (strpos($vnorm, 'javascript:') !== false || strpos($vnorm, 'vbscript:') !== false
+                        || strpos($vnorm, 'data:text/html') !== false || strpos($vnorm, 'expression(') !== false) {
+                        $file['error'] = 'SVG 文件含有不安全的属性值';
+                        return $file;
+                    }
+                }
+            }
         }
         return $file;
     }
@@ -869,7 +940,7 @@ class Skylaipr_Turbo_Mod {
     // $metadata；原图转换失败时返回 false，调用方回退旧压缩流程（静默
     // 回退，上传不受影响）；无文件可转时也返回 false（调用方走原有流程）。
     // 单张缩略图失败只跳过该张、记日志，不影响其他（R28 的教训）。
-    public function convert_attachment_to_webp($attachment_id, $metadata) {
+    public function convert_attachment_to_webp($attachment_id, $metadata, $force_keep_original = false) {
         $core = Skylaipr_Core::instance();
         if (!self::webp_supported()) return false;
         if (!is_array($metadata)) return false;
@@ -880,7 +951,10 @@ class Skylaipr_Turbo_Mod {
         if (!$file || !file_exists($file) || filesize($file) > self::WEBP_MAX_FILESIZE) return false;
 
         $quality = min(100, max(0, (int)$core->get_opt('turbo_webp_quality', 80)));
-        $keep_original = (bool)$core->get_opt('turbo_webp_keep_original', true);
+        // P1-5：批量转旧图时强制保留原图（$force_keep_original）。旧文章正文
+        // 里写死的 jpg/png 链接不会自动跟着变，删了原图就立即 404；批量路径
+        // 不删原图（新上传路径仍按用户 keep_original 设置走）。
+        $keep_original = $force_keep_original ? true : (bool)$core->get_opt('turbo_webp_keep_original', true);
         $max_width = (int)$core->get_opt('turbo_max_width', 0);
         $changed = false;
 
@@ -979,7 +1053,8 @@ class Skylaipr_Turbo_Mod {
     // 只有 nonce 不够，必须验权限）。
     // v2.2.3（P-6）：手动清缓存入口（后台性能体检页“缓存清理”卡片调）。
     // 只清 Skyline 自己的 sky: 键：scope=page 清 page_ 前缀，scope=all
-    // 清全部 sky: 键（cache_del_prefix('') 对应模式 'sky:*'，见该方法）。
+    // 清全部缓存（cache_del_prefix('') 对应模式 'sky:cache:*'，只清缓存，
+    // 不碰 sky:stats:/sky:lock:/sky:chat_rate_*，见该方法 P1-3）。
     // 只清 Redis 层，不碰 EdgeOne 缓存（2026-11-09 三层同清拖垮 FPM 的
     // 教训，message 里写明）；Redis 不可用时明确报错，不静默成功。
     public function ajax_clear_cache() {
@@ -1095,12 +1170,20 @@ class Skylaipr_Turbo_Mod {
                 $results[] = ['id' => $id, 'status' => 'failed', 'reason' => '无附件元数据（可能上传未完成）'];
                 continue;
             }
-            $new_meta = $this->convert_attachment_to_webp($id, $metadata);
+            $new_meta = $this->convert_attachment_to_webp($id, $metadata, true);
             if ($new_meta === false) {
                 $results[] = ['id' => $id, 'status' => 'failed', 'reason' => '转换失败（原图已保留）'];
                 continue;
             }
             update_post_meta($id, '_wp_attachment_metadata', $new_meta);
+            // P1-5：同步替换正文里写死的旧文件名。旧文章 post_content 里的
+            // jpg/png 链接不会跟着元数据变；把引用了旧图的文章正文换成 WebP
+            // 地址，并清页面缓存（否则缓存页仍指旧图）。原图在批量路径强制
+            // 保留，即使某篇漏换也不会 404。
+            $replaced_posts = $this->replace_webp_urls_in_content($id, $metadata, $new_meta);
+            if ($replaced_posts > 0 && class_exists('Skylaipr_Infra')) {
+                Skylaipr_Infra::instance()->cache_del_prefix('page_');
+            }
             $cos = 'off';
             if ($oss) {
                 // 转完立即重新同步到 COS，否则前台 URL（已重写为 COS 域名）
@@ -1112,6 +1195,64 @@ class Skylaipr_Turbo_Mod {
             $results[] = ['id' => $id, 'status' => 'converted', 'cos' => $cos];
         }
         wp_send_json_success(['results' => $results, 'stopped_early' => $stopped_early]);
+    }
+
+    // P1-5：批量转 WebP 后同步替换正文里的旧图地址。返回被改动的文章数。
+    // 只换“上传目录相对路径”（如 wp-content/uploads/2024/01/a.jpg →
+    // wp-content/uploads/2024/01/a.webp），站内 URL 与 COS 域名两种形式
+    // 的路径部分相同，一次替换全覆盖；只改 post/page 正文，不碰其他表。
+    private function replace_webp_urls_in_content($attachment_id, $old_meta, $new_meta) {
+        global $wpdb;
+        if (!isset($wpdb) || !method_exists($wpdb, 'query')) return 0;
+        if (!is_array($old_meta) || !is_array($new_meta)) return 0;
+        $upload_dir = function_exists('wp_upload_dir') ? wp_upload_dir() : null;
+        $base = 'wp-content/uploads';
+        if (is_array($upload_dir) && !empty($upload_dir['baseurl'])) {
+            $p = wp_parse_url($upload_dir['baseurl'], PHP_URL_PATH);
+            if (is_string($p) && trim($p, '/') !== '') $base = trim($p, '/');
+        }
+        // 旧→新相对路径对（原图 + 各尺寸），只收扩展名真的变了的。
+        $pairs = [];
+        $old_file = isset($old_meta['file']) ? (string)$old_meta['file'] : '';
+        $new_file = isset($new_meta['file']) ? (string)$new_meta['file'] : '';
+        if ($old_file !== '' && $new_file !== '' && $old_file !== $new_file) {
+            $pairs[] = [$old_file, $new_file];
+        }
+        if (!empty($old_meta['sizes']) && is_array($old_meta['sizes']) && !empty($new_meta['sizes']) && is_array($new_meta['sizes'])) {
+            foreach ($old_meta['sizes'] as $name => $oinfo) {
+                if (empty($oinfo['file']) || empty($new_meta['sizes'][$name]['file'])) continue;
+                $o = (string)$oinfo['file'];
+                $n = (string)$new_meta['sizes'][$name]['file'];
+                // 尺寸文件只记文件名，前面要拼上原图所在目录。
+                $odir = dirname($old_file);
+                if ($odir === '.') $odir = '';
+                $ofull = $odir !== '' ? $odir . '/' . $o : $o;
+                $ndir = dirname($new_file);
+                if ($ndir === '.') $ndir = '';
+                $nfull = $ndir !== '' ? $ndir . '/' . $n : $n;
+                if ($ofull !== $nfull) $pairs[] = [$ofull, $nfull];
+            }
+        }
+        if (empty($pairs)) return 0;
+        $updated = 0;
+        foreach ($pairs as $pair) {
+            list($old_rel, $new_rel) = $pair;
+            $old_path = '/' . $base . '/' . ltrim($old_rel, '/');
+            $new_path = '/' . $base . '/' . ltrim($new_rel, '/');
+            $rows = $wpdb->query($wpdb->prepare(
+                "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s) WHERE post_content LIKE %s AND post_type IN ('post', 'page')",
+                $old_path, $new_path, '%' . $wpdb->esc_like($old_path) . '%'
+            ));
+            if (is_int($rows) && $rows > 0) $updated += $rows;
+        }
+        if ($updated > 0) {
+            // 正文已改，页面缓存与对象缓存里的旧正文失效。
+            if (function_exists('clean_post_cache')) {
+                // 逐篇清缓存太重，这里只清页面缓存（调用方已调）；对象缓存
+                // 靠 WordPress 自身的 post 更新失效机制处理。
+            }
+        }
+        return $updated;
     }
 
     public function compress($metadata, $attachment_id) {
@@ -1262,6 +1403,10 @@ if (!class_exists('Skylaipr_OSS_Mod')) {
             add_filter('wp_generate_attachment_metadata', [$this, 'upload_all_sizes'], 99, 2);
             add_filter('wp_get_attachment_url', [$this, 'replace_url'], 99, 2);
             add_filter('wp_get_attachment_image_src', [$this, 'replace_image_src'], 99, 4);
+            // P1-4：srcset 也要替换成 COS 地址（Zero-Disk 删掉本地缩略图后，
+            // 响应式 srcset 仍指本地路径会 404）；删附件时同步删 COS 对象。
+            add_filter('wp_calculate_image_srcset', [$this, 'replace_srcset'], 99, 5);
+            add_action('delete_attachment', [$this, 'delete_cos_objects']);
             // v2.2.3（X-3）：skylaipr_oss_purge_pending / skylaipr_oss_retry_failed
             // 的 cron 回调改到插件主文件（skyline-ai-pro.php）加载期直接注
             // 册，不再依赖本构造器执行（Infra 初始化若抛错被 try/catch 吞
@@ -1914,6 +2059,65 @@ if (!class_exists('Skylaipr_OSS_Mod')) {
             $image[0] = str_replace(rtrim(get_site_url(), '/'), $domain, $image[0]);
             return $image;
         }
+
+        // P1-4：srcset 里每个尺寸的 URL 也替换成 COS 地址。Zero-Disk 24 小时
+        // 删掉本地缩略图后，响应式 srcset 若仍指本地路径会 404；与 replace_url
+        // 同款门控（oss_enable + 已同步标记），三项全空时不拼 https://.。
+        public function replace_srcset($sources, $size_array, $image_src, $image_meta, $attachment_id) {
+            if (!is_array($sources) || empty($sources)) return $sources;
+            $core = Skylaipr_Core::instance();
+            if (!$core->get_opt('oss_enable') || !get_post_meta($attachment_id, '_skylaipr_oss_synced', true)) return $sources;
+            $bucket = $core->get_opt('oss_bucket');
+            $endpoint = $core->get_opt('oss_endpoint');
+            $domain = $core->get_opt('oss_domain');
+            if (empty($bucket) && empty($endpoint) && empty($domain)) return $sources;
+            $domain = rtrim($domain ?: "https://{$bucket}.{$endpoint}", '/');
+            $site = rtrim(get_site_url(), '/');
+            foreach ($sources as $w => $src) {
+                if (!empty($src['url'])) $sources[$w]['url'] = str_replace($site, $domain, $src['url']);
+            }
+            return $sources;
+        }
+
+        // P1-4：媒体库删附件时同步删除 COS 远端对象（原图 + 全部尺寸），
+        // 并清理该附件待执行的 Zero-Disk 清理 Cron；否则 COS 上永久残留。
+        // delete_attachment 触发时元数据还在，可据此拼出对象 key。
+        public function delete_cos_objects($post_id) {
+            $core = Skylaipr_Core::instance();
+            if (!$core->get_opt('oss_enable')) return;
+            // 先清待执行 Cron：附件已删，24 小时后的 purge 再跑只会报错。
+            if (function_exists('wp_clear_scheduled_hook')) {
+                wp_clear_scheduled_hook('skylaipr_oss_purge_pending', [(int)$post_id]);
+            }
+            $attached_file = get_post_meta($post_id, '_wp_attached_file', true);
+            $metadata = wp_get_attachment_metadata($post_id);
+            if (empty($attached_file) && empty($metadata['sizes'])) return;
+            $upload_dir = wp_upload_dir();
+            $base_url_path = trim(wp_parse_url($upload_dir['baseurl'], PHP_URL_PATH), '/') ?: 'wp-content/uploads';
+            $keys = [];
+            if (!empty($attached_file)) $keys[] = $base_url_path . '/' . ltrim($attached_file, '/');
+            if (!empty($metadata['sizes']) && is_array($metadata['sizes'])) {
+                $rel_dir = dirname($attached_file);
+                if ($rel_dir === '.') $rel_dir = '';
+                foreach ($metadata['sizes'] as $size_info) {
+                    if (empty($size_info['file'])) continue;
+                    $rel = $rel_dir ? $rel_dir . '/' . basename($size_info['file']) : basename($size_info['file']);
+                    $keys[] = $base_url_path . '/' . ltrim($rel, '/');
+                }
+            }
+            $keys = array_values(array_unique($keys));
+            if (empty($keys)) return;
+            $client = $this->make_cos_client();
+            if (!$client) {
+                $core->log("⚠️ [OSS] 附件 #{$post_id} 已删，但 COS 客户端不可用，远端对象未清理：" . implode(', ', $keys), 'warn', 'OSS');
+                return;
+            }
+            foreach ($keys as $k) {
+                if (!$client->deleteObject($k)) {
+                    $core->log("⚠️ [OSS] 附件 #{$post_id} 的 COS 对象删除失败：{$k}", 'warn', 'OSS');
+                }
+            }
+        }
     }
 }
 
@@ -2012,6 +2216,18 @@ if (!class_exists('Skylaipr_Official_COS_Client')) {
                     'Bucket' => $this->bucket,
                     'Key'    => $key
                 ]);
+                return true;
+            } catch (\Throwable $e) {
+                return false;
+            }
+        }
+
+        // P1-4：删除 COS 对象（媒体库删附件时同步清理远端）。不存在的对象
+        // 也返回 true（幂等，删附件时不因远端缺失而报错）。
+        public function deleteObject($key) {
+            $key = ltrim($key, '/');
+            try {
+                $this->client->deleteObject(['Bucket' => $this->bucket, 'Key' => $key]);
                 return true;
             } catch (\Throwable $e) {
                 return false;

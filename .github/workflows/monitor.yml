@@ -2,8 +2,16 @@ name: 🔧 Auto-Heal CI
 
 on:
   schedule:
-    - cron: '0 */10 * * *'  # Every 10 minutes
+    # P1-8：每 10 分钟。旧写法 '0 */10 * * *' 是“每小时第 0 分、每 10 小时”
+    # 才跑一次，不是每 10 分钟。
+    - cron: '*/10 * * * *'
   workflow_dispatch:
+
+# P1-8：最小权限。默认 GITHUB_TOKEN 只读，重跑（actions）与建 Issue
+# （issues）会静默失败；只给这两项写权限，不给 contents。
+permissions:
+  actions: write
+  issues: write
 
 jobs:
   monitor-and-heal:
@@ -17,9 +25,12 @@ jobs:
         id: fetch_runs
         run: |
           RESPONSE=$(curl -s -H "Authorization: token $GITHUB_TOKEN"             "https://api.github.com/repos/$REPO_NAME/actions/runs?per_page=5&status=completed")
-          echo "response<<EOF" >> $GITHUB_OUTPUT
+          # P1-8：随机分隔符写 GITHUB_OUTPUT。固定 EOF 时响应 JSON 里若有
+          # 一行恰好是 EOF，会提前截断 heredoc、造成 Output 注入。
+          DELIM="EOF_$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          echo "response<<$DELIM" >> $GITHUB_OUTPUT
           echo "$RESPONSE" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          echo "$DELIM" >> $GITHUB_OUTPUT
 
       - name: 🐞 Parse failed runs
         id: parse_failed
@@ -28,8 +39,10 @@ jobs:
           # 旧代码引用的 $response 在全新 shell 里恒为空，failed_ids 也恒为空。
           RESPONSE: ${{ steps.fetch_runs.outputs.response }}
         run: |
-          # Extract failed run IDs
-          FAILED_IDS=$(echo "$RESPONSE" | jq -r '.workflow_runs[] | select(.conclusion=="failure" or .conclusion=="cancelled") | .id' | tr '\n' ' ')
+          # P1-8：只取 conclusion == failure。cancelled 是人工取消，不算故障、
+          # 不重跑；同时排除本监控工作流自身的运行（否则监控失败会自己重跑
+          # 自己、无限自循环）。用 workflow 文件路径识别自身。
+          FAILED_IDS=$(echo "$RESPONSE" | jq -r '.workflow_runs[] | select(.conclusion=="failure") | select(.path != ".github/workflows/monitor.yml") | .id' | tr '\n' ' ')
           echo "failed_ids=$FAILED_IDS" >> $GITHUB_OUTPUT
 
       - name: ♻️ Retry failed workflows
@@ -52,6 +65,19 @@ jobs:
             const failedIds = process.env.FAILED_IDS.split(' ').filter(Boolean);
             if (failedIds.length > 0) {
               const issueTitle = `⚠️ Auto-Heal CI: ${failedIds.length} workflow(s) failed`;
+              // P1-8：建单前查重。已有同标题的 Open Issue 时不再新建，
+              // 否则每次运行都建一张、Issue 无限堆积。
+              const existing = await github.rest.issues.listForRepo({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                per_page: 100
+              });
+              const dup = existing.data.find(i => i.title === issueTitle);
+              if (dup) {
+                core.info(`已有同标题的 Open Issue #${dup.number}，跳过新建`);
+                return;
+              }
               const issueBody = `The following workflow runs failed and were automatically retried:\n${failedIds.map(id => `- https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${id}`).join('\n')}`;
               await github.rest.issues.create({
                 owner: context.repo.owner,

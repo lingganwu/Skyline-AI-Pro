@@ -1,5 +1,10 @@
 name: 构建并发布插件 (Build and Release)
 
+# P1-8：上传 Release 附件（softprops/action-gh-release）需要 contents: write；
+# 默认 GITHUB_TOKEN 只读时会静默失败。
+permissions:
+  contents: write
+
 on:
   release:
     types: [published]

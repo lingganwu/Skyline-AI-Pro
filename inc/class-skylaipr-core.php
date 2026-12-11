@@ -4,6 +4,11 @@ if (!defined('ABSPATH')) exit;
 class Skylaipr_Core {
     private static $instance = null;
     private $options = [];
+    // P0-5：整包配置缓存。$db_options 为 get_option('skylaipr_ai_settings')
+    // 整包载入结果，$options_loaded 标记本请求内是否已读过库；get_opt()
+    // 每请求最多读库 1 次，不再写 transient/Redis。
+    private $db_options = [];
+    private $options_loaded = false;
     private $stat_cache = [];
     private $log_file;
 
@@ -440,42 +445,40 @@ class Skylaipr_Core {
     }
 
     public function get_opt($key, $default = null) {
-        if (isset($this->options[$key])) return $this->options[$key];
+        // P0-5：整包读配置，不再按单键拆 transient。
+        // 旧写法每个配置项一个 skylaipr_opt_<md5> transient：get_transient()
+        // 在缓存未命中与缓存值本身是 false 时都返回 false，21 个默认 false 的
+        // 开关每次读都穿透重写；null 值同理；且 api_key 等密钥明文扩散到
+        // transient 表与 Redis。现改为每请求只读一次 get_option 整包，用
+        // array_key_exists 区分“键存在但值为 false/null”与“键不存在”，
+        // 单请求最多 1 次读库、0 次写库；旧 transient 不再被读（残留的由
+        // 保存配置时与卸载时清理，TTL 到了也会自己过期）。
+        if (array_key_exists($key, $this->options)) return $this->options[$key];
 
-        $cache_key = 'skylaipr_opt_' . md5($key);
-        
-        $infra = class_exists('Skylaipr_Infra') ? Skylaipr_Infra::instance() : null;
-        if ($infra && method_exists($infra, 'cache_get')) {
-            // 配置读不计入缓存命中统计（track=false）：每请求数十次配置读
-            // 若都算命中，cache_hits 会被撑高、失去健康信号意义（P3）。
-            // 页面缓存命中、call_api() 缓存命中仍正常计数，不受影响。
-            $cached = $infra->cache_get($cache_key, null, 3600, false);
-            if ($cached !== null) { $this->options[$key] = $cached; return $cached; }
+        if (!$this->options_loaded) {
+            $this->db_options = get_option('skylaipr_ai_settings', []);
+            if (!is_array($this->db_options)) $this->db_options = [];
+            $this->options_loaded = true;
         }
-        
-        $transient = get_transient($cache_key);
-        if ($transient !== false) { $this->options[$key] = $transient; return $transient; }
-        
-        $db_opts = get_option('skylaipr_ai_settings', []);
-        $val = $db_opts[$key] ?? ($this->get_config_schema()[$key]['default'] ?? $default);
 
-        // L33：注意——api_key / oss_sk / redis_auth 等密钥经 get_opt()
-        // 会以明文进 Redis 缓存（下面 cache_set 的 skylaipr_opt_*，TTL 3600 秒）
-        // 与 transient：这是已知现状，不改行为；调用方与部署方须知晓——
-        // Redis 须按内网服务对待、不要对外暴露，密钥轮换后须清掉 skylaipr_opt_*
-        // 缓存（后台保存配置时已清），否则旧密钥最长残留 1 小时。
-        set_transient($cache_key, $val, 3600);
-        if ($infra) $infra->cache_set($cache_key, $val, 3600);
+        if (array_key_exists($key, $this->db_options)) {
+            $val = $this->db_options[$key];
+        } else {
+            $schema = $this->get_config_schema();
+            $val = $schema[$key]['default'] ?? $default;
+        }
         $this->options[$key] = $val;
-        
         return $val;
     }
 
     // M20：清空内存里的配置缓存。handle_settings() 保存成功后调用，
     // 否则同一请求内渲染设置页时 get_opt() 仍返回保存前的值。
-    // 只清内存缓存；Redis/transient 里的 skylaipr_opt_* 由保存方另行清理。
+    // 同时重置整包已读标记，下次 get_opt() 重新从库里读新值。
+    // 只清内存缓存；Redis/transient 里的残留 skylaipr_opt_* 由保存方另行清理。
     public function clear_opt_cache() {
         $this->options = [];
+        $this->db_options = [];
+        $this->options_loaded = false;
     }
 
     // L16：单日日志轮转标记——清理每天只做一次（静态标记 + transient 双保险，

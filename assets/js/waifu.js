@@ -110,8 +110,12 @@ function skylaiprMdInline(s) {
         return '\u0001' + (codes.length - 1) + '\u0001';
     });
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (m, text, url) {
-        if (/^(javascript|data|vbscript):/i.test(url)) return text;
-        links.push('<a href="' + url + '" target="_blank" rel="noopener">' + text + '</a>');
+        // P1-1：严格白名单。先去掉前导控制字符与空白（\x01javascript: 这类
+        // 写法会绕过 ^ 锚点的黑名单检查，浏览器仍会执行）；只允许 http、https、
+        // 斜杠、井号开头，其余只渲染纯文本。
+        var clean = url.replace(/^[\u0000-\u0020]+/, '');
+        if (!/^(https?:\/\/|\/|#)/i.test(clean)) return text;
+        links.push('<a href="' + clean + '" target="_blank" rel="noopener">' + text + '</a>');
         return '\u0002' + (links.length - 1) + '\u0002';
     });
     // 裸网址自动变链接：末尾的中英文标点不算进链接。
