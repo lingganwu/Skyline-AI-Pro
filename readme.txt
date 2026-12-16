@@ -4,7 +4,7 @@ Tags: ai, content-automation, seo, productivity, image-optimization
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.2.12
+Stable tag: 2.2.13
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -119,6 +119,11 @@ For help, please use the WordPress.org plugin support forum for Skyline AI Pro �
 You can also contact the author by email at admin@lgwu.net. Please include your WordPress version, PHP version, the plugin version, and the steps to reproduce any problem.
 
 == Changelog ==
+
+= 2.2.13 =
+* Security: includes the full audit remediation (5 P0 + 8 P1) prepared after 2.2.12 — SVG upload capability gate and DOMDocument whitelist sanitization, internal-link insertion that can no longer inject links inside attributes or code blocks, page cache skipping private-cookie requests with mobile/desktop buckets, settings reads without per-key transient/Redis writes, Markdown link URL whitelist, backup secret redaction, namespaced Redis cache keys, COS srcset rewrite and attachment cleanup, WebP batch keeping originals with content URL rewrite, HTML-preserving auto-polish with paragraph-boundary chunking, and image-spider protocol/port/response-size limits with IP pinning.
+* Fixed: automatic SEO (tags, slug, excerpt, polish) now runs synchronously when a post is published instead of relying solely on WP-Cron, which could silently starve when the cron loopback was unreachable; failures still schedule a one-hour retry, partial failures now also retry, and every branch logs its reason.
+* Fixed: page-cache keys now include content-affecting query parameters (orderby/order and theme list filters), and requests with unknown query parameters bypass the page cache, so sorted/filtered list variants can no longer pollute the homepage cache.
 
 = 2.2.12 =
 * Security (audit remediation, 5 P0 + 8 P1): SVG uploads now require the unfiltered_html capability and are sanitized with a DOMDocument whitelist (rejects script/foreignObject/event handlers, javascript:/data: URIs and non-UTF-8 payloads); the internal-link inserter re-splits HTML after each replacement and skips a, pre, code, script, style, textarea, button and h1–h6, so links can no longer be injected inside attributes or code blocks; page cache skips requests carrying private cookies (logged-in/comment/woo) and separates mobile/desktop buckets; get_opt() reads the whole settings array once per request and no longer writes per-key transients or Redis entries (API keys no longer spread to transients/Redis); the Markdown link renderer only allows http(s)/, / and # URLs; backups redact the image API key and clean stale secrets from old backups; Redis cache keys are now namespaced under sky:cache: so clearing the cache no longer wipes cumulative stats, locks or chat rate-limit buckets; OSS now rewrites srcset URLs to COS and deletes COS objects when an attachment is deleted; WebP batch conversion forces keeping the original and rewrites old image URLs in post content; auto-polish preserves HTML structure and splits long posts at paragraph boundaries; the image spider enforces http/https on ports 80/443, caps response size, and pins resolved IPs via CURLOPT_RESOLVE; the auto-heal workflow runs every 10 minutes with minimal permissions, skips cancelled/self runs, and de-duplicates issues.

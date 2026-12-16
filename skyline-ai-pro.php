@@ -3,7 +3,7 @@
 Plugin Name: Skyline AI Pro
 Plugin URI: https://github.com/lingganwu/Skyline-AI-Pro
 Description: AI 运营中台：集成主流 AI 模型，提供访客聊天助手、AI 绘图、SEO 自动补全、图片同步与缓存优化。
-Version: 2.2.12
+Version: 2.2.13
 Requires at least: 5.8
 Requires PHP: 7.4
 Author:      LingGanWu
@@ -15,7 +15,7 @@ Text Domain: skyline-ai-pro
 
 if (!defined('ABSPATH')) exit;
 
-define('SKYLAIPR_VERSION', '2.2.12');
+define('SKYLAIPR_VERSION', '2.2.13');
 
 define('SKYLAIPR_PATH', plugin_dir_path(__FILE__));
 define('SKYLAIPR_URL', plugin_dir_url(__FILE__));
@@ -49,7 +49,7 @@ add_action('skylaipr_async_spider', function ($pid) {
     if (class_exists('Skylaipr_Content')) Skylaipr_Content::instance()->auto_spider($pid);
 });
 add_action('skylaipr_async_seo', function ($pid) {
-    if (class_exists('Skylaipr_Content')) Skylaipr_Content::instance()->auto_seo_meta($pid);
+    if (class_exists('Skylaipr_Content')) Skylaipr_Content::instance()->auto_seo_meta($pid, null, true, 'cron');
 });
 add_action('skylaipr_oss_purge_pending', function ($attachment_id) {
     if (class_exists('Skylaipr_OSS_Mod')) Skylaipr_OSS_Mod::instance()->purge_pending_deletes($attachment_id);

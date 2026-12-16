@@ -77,15 +77,34 @@ class Skylaipr_Content {
         });
     }
 
+    // v2.2.13：自动 SEO 不再只依赖 WP-Cron。根因（T20261208-008）：
+    // 发布时只排期 skylaipr_async_seo（+5 秒），执行靠下次访问触发
+    // wp-cron.php；线上站 wp-cron 回环不通、doing_cron 锁卡住时事件
+    // 一直挂起、无日志、无报错。主号已在服务器上直接调 auto_seo_meta()
+    // 验证同步跑是通的（标签、slug、摘要成功），所以改为保存时同步跑
+    // + 失败才排期重试：同步跑失败（全部/部分）时由 auto_seo_meta()
+    // 按原规则排期 1 小时后重试，WP-Cron 只留作重试兜底，不再是主链路。
+    // 代价是保存请求会多等几秒 AI 调用（标签、slug、摘要各 1 次，润色
+    // 按段多次）；换来的是发布即执行，不再依赖下次访问。同步跑写库走
+    // $wpdb->update，不触发 save_post，不会递归；auto_seo_meta() 内已
+    // session_write_close()，不阻塞同一用户的其他后台请求。
     public function trigger_async_tasks($pid, $post) {
-        if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
-        if (wp_is_post_revision($pid) || $post->post_status != 'publish') return;
-
         $core = Skylaipr_Core::instance();
-        
+        if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) {
+            $core->log("自动 SEO 跳过 [$pid]：自动保存", 'info', 'SEO');
+            return;
+        }
+        if (wp_is_post_revision($pid) || !is_object($post) || $post->post_status != 'publish') {
+            $core->log("自动 SEO 跳过 [$pid]：修订版或未发布（状态：" . (is_object($post) ? $post->post_status : '未知') . "）", 'info', 'SEO');
+            return;
+        }
+
         if ($core->get_opt('spider_enable') && $core->get_opt('spider_auto')) {
             if (!wp_next_scheduled('skylaipr_async_spider', [$pid])) {
                 wp_schedule_single_event(time() + 2, 'skylaipr_async_spider', [$pid]);
+                $core->log("图片同步已排期 [$pid]（2 秒后，WP-Cron 执行）", 'info', 'Spider');
+            } else {
+                $core->log("图片同步跳过排期 [$pid]：已有排期事件", 'info', 'Spider');
             }
         }
 
@@ -93,7 +112,7 @@ class Skylaipr_Content {
         $do_slug = $core->get_opt('auto_slug');
         $do_excerpt = $core->get_opt('auto_excerpt');
         $do_polish = $core->get_opt('auto_polish');
-        
+
         if ($do_tags || $do_slug || $do_excerpt || $do_polish) {
             // v2.1.1：失败满 3 次后 _skylaipr_seo_done 被置 1、自动重试链停止；
             // 但手动点“更新”保存时应给一次复活机会——否则日志里“下次保存
@@ -106,11 +125,24 @@ class Skylaipr_Content {
                 delete_post_meta($pid, '_skylaipr_seo_done');
                 delete_post_meta($pid, '_skylaipr_seo_fail_count');
                 $seo_done = false;
-                $core->log("自动 SEO 曾因连续失败满 3 次停止重试，本次保存已重置、重新排期 [$pid]", 'info', 'SEO');
+                $core->log("自动 SEO 曾因连续失败满 3 次停止重试，本次保存已重置、将同步执行 [$pid]", 'info', 'SEO');
             }
-            if (!$seo_done && !wp_next_scheduled('skylaipr_async_seo', [$pid])) {
-                wp_schedule_single_event(time() + 5, 'skylaipr_async_seo', [$pid]);
+            if ($seo_done) {
+                $core->log("自动 SEO 跳过 [$pid]：已标记完成", 'info', 'SEO');
+            } else {
+                // v2.2.13：保存时同步跑，不再排期等 WP-Cron。失败时
+                // auto_seo_meta() 内排期 1 小时后重试并记日志。
+                if (function_exists('set_time_limit')) @set_time_limit(120);
+                $result = $this->auto_seo_meta((int)$pid, null, true, 'save');
+                if ($result === null) {
+                    $core->log("自动 SEO 未执行 [$pid]：执行器提前返回（原因见执行器日志）", 'warn', 'SEO');
+                } elseif (!empty($result['failed'])) {
+                    $core->log("自动 SEO 保存时同步执行未完成 [$pid]，失败项已排期重试", 'warn', 'SEO');
+                }
+                // 全部成功时 auto_seo_meta() 内已记完成日志，这里不再重复。
             }
+        } else {
+            $core->log("自动 SEO 跳过 [$pid]：标签、Slug、摘要、润色四开关全关", 'info', 'SEO');
         }
     }
 
@@ -1094,19 +1126,33 @@ class Skylaipr_Content {
         return !empty($chunks) ? $chunks : [$content];
     }
 
-    public function auto_seo_meta($pid, $only = null, $reschedule_on_fail = true) {
-        $post = get_post($pid);
-        if (!$post) return null;
-        
-        if (get_post_meta($pid, '_skylaipr_seo_done', true)) return null;
-
+    // $source：触发来源（'save' 保存同步 / 'cron' 定时重试 /
+    // 'batch' 批量补全），只用于开始日志里的来源标注，不影响生成逻辑。
+    // v2.2.13：全部成功与无任何尝试时记完成日志；逐项成功记日志；
+    // 部分成功时失败项也排期 1 小时后重试（只靠“下次保存”时，定时
+    // 发布的文章发布后无人再保存，失败项会永久停摆）。
+    public function auto_seo_meta($pid, $only = null, $reschedule_on_fail = true, $source = 'cron') {
         $core = Skylaipr_Core::instance();
+        $post = get_post($pid);
+        if (!$post) {
+            $core->log("自动 SEO 未执行 [$pid]：文章不存在", 'warn', 'SEO');
+            return null;
+        }
+
+        if (get_post_meta($pid, '_skylaipr_seo_done', true)) {
+            $core->log("自动 SEO 跳过 [$pid]：已标记完成", 'info', 'SEO');
+            return null;
+        }
+
         $do_tags = $core->get_opt('auto_tags');
         $do_slug = $core->get_opt('auto_slug');
         $do_excerpt = $core->get_opt('auto_excerpt');
         $do_polish = $core->get_opt('auto_polish');
 
-        if (!$do_tags && !$do_slug && !$do_excerpt && !$do_polish) return null;
+        if (!$do_tags && !$do_slug && !$do_excerpt && !$do_polish) {
+            $core->log("自动 SEO 跳过 [$pid]：标签、Slug、摘要、润色四开关全关", 'info', 'SEO');
+            return null;
+        }
         if ($only !== null) {
             $only = array_values(array_intersect((array)$only, ['tags', 'slug', 'excerpt', 'polish']));
             // 只要缺的项、对应开关却全关着：直接返回，不跑、也不标记完成
@@ -1114,9 +1160,14 @@ class Skylaipr_Content {
             $want = ['tags' => $do_tags, 'slug' => $do_slug, 'excerpt' => $do_excerpt, 'polish' => $do_polish];
             $any_wanted = false;
             foreach ($only as $it) { if (!empty($want[$it])) { $any_wanted = true; break; } }
-            if (!$any_wanted) return null;
+            if (!$any_wanted) {
+                $core->log("自动 SEO 跳过 [$pid]：指定缺项对应开关全关", 'info', 'SEO');
+                return null;
+            }
         }
         if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        $source_label = ['save' => '保存同步', 'cron' => '定时重试', 'batch' => '批量补全'][$source] ?? $source;
+        $core->log("自动 SEO 开始执行 [$pid]（触发：{$source_label}）", 'info', 'SEO');
 
         $updates = [];
         $any_success = false;
@@ -1220,7 +1271,7 @@ class Skylaipr_Content {
                 : "请基于以下内容提取5个核心SEO标签，用逗号分隔，不要其他文字和编号：\n\n" . mb_substr(wp_strip_all_tags($text), 0, 1500);
             $any_attempted = true;
             $tags = $core->call_api([['role'=>'user', 'content'=>$prompt]]);
-            if ($tags && !is_wp_error($tags)) { wp_set_post_tags($pid, str_replace(['，', '、'], ',', $tags), true); $any_success = true; $succeeded[] = 'tags'; }
+            if ($tags && !is_wp_error($tags)) { wp_set_post_tags($pid, str_replace(['，', '、'], ',', $tags), true); $any_success = true; $succeeded[] = 'tags'; $core->log("自动 SEO 标签成功 [$pid]", 'info', 'SEO'); }
             else { $failed['tags'] = $failed_reason($tags, 'API 未返回标签'); }
         }
         if ($do_slug && ($only === null || in_array('slug', $only, true))) {
@@ -1232,7 +1283,7 @@ class Skylaipr_Content {
             $slug = $core->call_api([['role'=>'user', 'content'=>$prompt]], 0.7, false);
             if ($slug && !is_wp_error($slug)) {
                 $slug = sanitize_title(wp_strip_all_tags(preg_replace('/^(Here.*?:\s*)/i', '', $slug)));
-                if ($slug) { $updates['post_name'] = substr(trim(preg_replace('/-+/', '-', $slug), '-'), 0, 60); $any_success = true; $succeeded[] = 'slug'; }
+                if ($slug) { $updates['post_name'] = substr(trim(preg_replace('/-+/', '-', $slug), '-'), 0, 60); $any_success = true; $succeeded[] = 'slug'; $core->log("自动 SEO Slug 成功 [$pid]", 'info', 'SEO'); }
                 else { $failed['slug'] = 'AI 返回的 Slug 为空或无效'; }
             } else {
                 $failed['slug'] = $failed_reason($slug, 'API 未返回 Slug');
@@ -1255,6 +1306,7 @@ class Skylaipr_Content {
                 $updates['post_excerpt'] = trim(mb_substr(wp_strip_all_tags($excerpt), 0, 150));
                 $any_success = true;
                 $succeeded[] = 'excerpt';
+                $core->log("自动 SEO 摘要成功 [$pid]", 'info', 'SEO');
             } else {
                 $failed['excerpt'] = $failed_reason($excerpt, 'API 未返回摘要');
             }
@@ -1268,7 +1320,8 @@ class Skylaipr_Content {
         }
 
         // R5（v2.2.3 F-11）：只有本次请求的所有尝试项都成功才标记
-        // _skylaipr_seo_done；部分成功时不置——失败项留待下次保存重试
+        // _skylaipr_seo_done；部分成功时不置——失败项留待下次保存重试，
+        // v2.2.13 起同时排期 1 小时后重试（见下，部分成功分支）。
         // （旧写法任一项成功即置完成，失败项永久不再重试）。全部失败
         // 时沿用旧规则：失败计数 +1，满 3 次标记完成、停止重试，否
         // 则 1 小时后重排。无任何尝试（如只要摘要但摘要已存在）时直
@@ -1277,13 +1330,26 @@ class Skylaipr_Content {
         if ($all_succeeded || !$any_attempted) {
             update_post_meta($pid, '_skylaipr_seo_done', 1);
             delete_post_meta($pid, '_skylaipr_seo_fail_count');
+            if ($all_succeeded) {
+                $core->log("自动 SEO 全部完成 [$pid]（成功：" . implode('、', $succeeded) . "）", 'info', 'SEO');
+            } else {
+                $core->log("自动 SEO 无任何尝试 [$pid]（如只要摘要但摘要已存在），已标记完成", 'info', 'SEO');
+            }
         } elseif (!empty($succeeded)) {
-            // 部分成功：不标记完成、不计失败次数，失败项下次保存重试。
-            $core->log("自动 SEO 部分成功 [$pid]（成功：" . implode('、', $succeeded) . "；失败：" . implode('、', array_keys($failed)) . "），未标记完成，下次保存时重试失败项", 'info', 'SEO');
+            // 部分成功：不标记完成、不计失败次数。v2.2.13：失败项 1 小时后
+            // 排期重试——只靠“下次保存再触发”时，定时发布的文章发布后无人
+            // 再保存，失败项会永久停摆。批量调用传 $reschedule_on_fail=false，不排期。
+            $reason = $this->seo_failed_reason($failed, array_keys($failed));
+            $core->log("自动 SEO 部分成功 [$pid]（成功：" . implode('、', $succeeded) . "；失败：" . $reason . "），未标记完成", 'info', 'SEO');
+            if ($reschedule_on_fail && !wp_next_scheduled('skylaipr_async_seo', [(int)$pid])) {
+                wp_schedule_single_event(time() + 3600, 'skylaipr_async_seo', [(int)$pid]);
+                $core->log("自动 SEO 部分成功 [$pid]，失败项已排期 1 小时后重试", 'warn', 'SEO');
+            }
         } else {
             $fails = (int)get_post_meta($pid, '_skylaipr_seo_fail_count', true) + 1;
             update_post_meta($pid, '_skylaipr_seo_fail_count', $fails);
-            $core->log("自动 SEO 全部失败 [$pid]（第 {$fails} 次），未标记完成，下次保存时重试", 'warn', 'SEO');
+            $reason = $this->seo_failed_reason($failed, array_keys($failed));
+            $core->log("自动 SEO 全部失败 [$pid]（第 {$fails} 次；{$reason}），未标记完成，下次保存时重试", 'warn', 'SEO');
             if ($fails >= 3) {
                 update_post_meta($pid, '_skylaipr_seo_done', 1);
                 $core->log("自动 SEO 连续失败满 3 次 [$pid]，已停止重试", 'warn', 'SEO');
@@ -1465,7 +1531,7 @@ class Skylaipr_Content {
                 delete_post_meta($id, '_skylaipr_seo_done');
                 delete_post_meta($id, '_skylaipr_seo_fail_count');
             }
-            $res = $this->auto_seo_meta($id, $missing, false);
+            $res = $this->auto_seo_meta($id, $missing, false, 'batch');
             if ($res === null) {
                 $results[] = ['id' => $id, 'status' => 'skipped', 'title' => $post->post_title, 'reason' => $this->seo_skipped_reason($missing)];
                 continue;

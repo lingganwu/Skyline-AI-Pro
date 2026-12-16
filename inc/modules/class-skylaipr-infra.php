@@ -361,6 +361,17 @@ class Skylaipr_Redis_Mod {
         if (!empty($parsed['query'])) {
             parse_str($parsed['query'], $query);
             if (isset($query['rest_route']) || isset($query['s']) || isset($query['preview']) || isset($query['amp'])) return;
+            // 首页污染修复：白名单外的查询参数可能影响内容（子比自定义
+            // 筛选等），一律不读不写页面缓存，防止 /?orderby=sales_volume
+            // 这类变体把排序页写进首页缓存键。跟踪参数不影响内容，仍可命中。
+            $allowed_params = $this->page_cache_allowed_params();
+            foreach (array_keys($query) as $qk) {
+                $lk = strtolower((string)$qk);
+                if (in_array($lk, $allowed_params, true)) continue;
+                if (strpos($lk, 'utm_') === 0) continue;
+                if (in_array($lk, ['gclid', 'fbclid', 'msclkid', 'spm', 'from', 'ref'], true)) continue;
+                return;
+            }
         }
 
         $infra = Skylaipr_Infra::instance();
@@ -442,13 +453,21 @@ class Skylaipr_Redis_Mod {
     // 都生成独立 key（?a=1、?a=2… 各一个），600 秒 TTL 内可被随机串
     // 刷出大量无用 key 挤占 Redis。?s=、?preview=、?amp、rest_route
     // 本就被排除，不受影响。
+    // 影响页面内容的查询参数白名单：除 WP 核心查询变量外，子比列表的
+    // orderby/order/topics/type/nofilter 与作者页 tab/status 也会改变
+    // 输出，必须进缓存键分别缓存，否则排序/筛选变体会与默认页共用
+    // 同一键互相污染。
+    private function page_cache_allowed_params() {
+        return ['paged', 'page', 'p', 'cpage', 'post_type', 'cat', 'category_name', 'tag', 'author', 'year', 'monthnum', 'day', 'orderby', 'order', 'topics', 'type', 'nofilter', 'tab', 'status', 'post_status'];
+    }
+
     public function page_cache_key($uri) {
         $parsed = wp_parse_url($uri);
         $path = $parsed['path'] ?? '/';
         $query = [];
         if (!empty($parsed['query'])) {
             parse_str($parsed['query'], $query);
-            $allowed = ['paged', 'page', 'p', 'cpage', 'post_type', 'cat', 'category_name', 'tag', 'author', 'year', 'monthnum', 'day'];
+            $allowed = $this->page_cache_allowed_params();
             foreach ($query as $k => $v) {
                 if (!in_array(strtolower($k), $allowed, true)) { unset($query[$k]); continue; }
                 // T2 复查：白名单内的值也逐个清理，非标量值直接丢弃，
