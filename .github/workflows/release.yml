@@ -24,9 +24,10 @@ jobs:
         with:
           php-version: '7.4'
 
-      - name: 安装腾讯云 SDK (Install Composer dependencies)
-        # 这一步会根据您的 composer.json 自动下载 vendor 文件夹
-        run: composer install --no-dev --prefer-dist --optimize-autoloader
+      # P2-6（B 单）：不再 composer install。readme 明示腾讯云 COS SDK
+      # 不内置、由站长经 Composer 自行安装；把含 guzzlehttp/guzzle 的
+      # vendor 打进 Release 包与 readme 矛盾，且有与其他插件冲突风险。
+      # 发布包与 WP.org 包一致不带 SDK（rsync 亦排除 vendor）。
 
       - name: 整理文件夹并剔除无用文件 (Prepare Plugin Folder)
         run: |
@@ -42,6 +43,7 @@ jobs:
           --exclude README.md \
           --exclude composer.json \
           --exclude composer.lock \
+          --exclude vendor \
           --exclude .DS_Store
           
           # 3. 打包成最终的压缩包

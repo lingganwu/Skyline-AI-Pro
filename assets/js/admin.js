@@ -1,13 +1,18 @@
 document.addEventListener('DOMContentLoaded', function() {
-    console.log('🚀 Skyline AI Pro v2.2.10 Enterprise Engine Loaded');
+    console.log('🚀 Skyline AI Pro v2.2.13 Enterprise Engine Loaded');
 
     // 表单保存按钮动画增强
+    // P2-1（B 单）：改监听表单 submit 而非按钮 click。click 在浏览器
+    // 原生校验（url/number 格式、范围）拦截提交之前就已触发，会把按钮
+    // 设为 pointer-events:none 且页面不刷新，用户改好输入也无法再提交
+    // （假死）。submit 事件只在原生校验通过、真正提交时才触发。
     const saveBtn = document.querySelector('.sky-save-btn');
-    if (saveBtn) {
-        saveBtn.addEventListener('click', function() {
-            this.innerHTML = '同步配置中...';
-            this.style.opacity = '0.7';
-            this.style.pointerEvents = 'none';
+    const saveForm = saveBtn ? saveBtn.closest('form') : null;
+    if (saveBtn && saveForm) {
+        saveForm.addEventListener('submit', function() {
+            saveBtn.innerHTML = '同步配置中...';
+            saveBtn.style.opacity = '0.7';
+            saveBtn.style.pointerEvents = 'none';
         });
     }
 });

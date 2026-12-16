@@ -51,8 +51,14 @@ var skylaiprAjaxUrl = skylaiprEditorData.ajaxUrl || ((typeof ajaxurl !== 'undefi
 
                 if(matches.length === 0) return alert('✅ 未发现外部图片！');
 
-                for(var i=0; i<matches.length; i++) {
-                    var m = matches[i];
+                // P2-4（B 单）：按 URL 长度降序替换占位符。正文同时含短 URL
+                // 与以它为前缀的长 URL（带参数）时，先替换短串会破坏长串
+                // 前缀；长串先换则互不干扰。队列处理顺序不变，只改替换顺序。
+                var replaceOrder = matches.slice().sort(function(a, b) {
+                    return Math.max(b.raw.length, b.real.length) - Math.max(a.raw.length, a.real.length);
+                });
+                for(var i=0; i<replaceOrder.length; i++) {
+                    var m = replaceOrder[i];
                     tempContent = tempContent.split(m.raw).join(m.holder);
                     if(m.real !== m.raw) tempContent = tempContent.split(m.real).join(m.holder);
                 }

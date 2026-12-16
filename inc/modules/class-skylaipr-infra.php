@@ -199,12 +199,12 @@ class Skylaipr_Infra {
     // （升级前写入的 key 最长一个 TTL 后自然过期，不会报错）。
     private function cache_encode($val) {
         if (is_string($val)) return 'sky:v1:s:' . $val;
-        if (is_array($val)) return 'sky:v1:j:' . json_encode($val);
+        if (is_array($val)) return 'sky:v1:j:' . wp_json_encode($val);
         if (is_int($val)) return 'sky:v1:i:' . $val;
         if (is_float($val)) return 'sky:v1:f:' . $val;
         if (is_bool($val)) return 'sky:v1:b:' . ($val ? '1' : '0');
         if ($val === null) return 'sky:v1:n:';
-        return 'sky:v1:j:' . json_encode($val);
+        return 'sky:v1:j:' . wp_json_encode($val);
     }
 
     private function cache_decode($raw) {
@@ -900,7 +900,9 @@ class Skylaipr_Turbo_Mod {
                     if ($scaled !== false) { imagedestroy($img); $img = $scaled; }
                 }
             }
-            $tmp = tempnam(dirname($new), 'skywebp');
+            // P3（B 单）：wp_tempnam 带目录参数，临时文件仍建在目标同目录，
+            // 保证后续 fs_move 是同文件系统原子改名。
+            $tmp = function_exists('wp_tempnam') ? wp_tempnam('skywebp', dirname($new)) : tempnam(dirname($new), 'skywebp');
             if ($tmp === false) { imagedestroy($img); return false; }
             $ok = $this->encode_webp($img, $tmp, $quality);
             imagedestroy($img);

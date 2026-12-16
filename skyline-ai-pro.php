@@ -138,15 +138,8 @@ if (!function_exists('skylaipr_batch_process')) {
 if (!function_exists('skylaipr_create_backup')) {
     function skylaipr_create_backup() { return Skylaipr_Utils::create_backup(); }
 }
-if (!function_exists('skylaipr_translate_content')) {
-    function skylaipr_translate_content($content, $target_lang = 'en') { return Skylaipr_Utils::translate_content($content, $target_lang); }
-}
 if (!function_exists('skylaipr_manage_cache')) {
     function skylaipr_manage_cache() { return Skylaipr_Utils::manage_cache(); }
 }
-if (!function_exists('skylaipr_help_docs')) {
-    function skylaipr_help_docs() { return Skylaipr_Utils::get_help_docs(); }
-}
-if (!function_exists('skylaipr_sdk_integration')) {
-    function skylaipr_sdk_integration() { return Skylaipr_Utils::sdk_integration(); }
-}
+// P3（B 单）：skylaipr_translate_content / skylaipr_help_docs /
+// skylaipr_sdk_integration 三个未实现桩及其包装函数已移除（无内部调用）。

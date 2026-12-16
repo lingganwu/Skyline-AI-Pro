@@ -992,6 +992,10 @@ class Skylaipr_Content {
         // 解析与匹配见 get_spider_excluded_domains() / is_host_spider_excluded()，
         // 与手动单张同步共用同一份逻辑（N-A2）。
         $excluded_domains = $this->get_spider_excluded_domains();
+        // P2-4（B 单）：替换先收集、循环后按 URL 长度降序统一执行。
+        // 正文同时含短 URL 与以它为前缀的长 URL（带参数）时，边下边
+        // str_replace 先换短串会破坏长串前缀；长串先换则互不干扰。
+        $replacements = [];
         foreach($candidates as $url_raw) {
             if ($processed_count >= $max_img) { $has_more = true; break; }
             // v2.2.8：批量路径的墙钟截止点：到点即停，剩下的图由批量
@@ -1008,7 +1012,7 @@ class Skylaipr_Content {
             $res = $this->download_image($url_real, $pid);
             if(isset($res['id'])) {
                 $local_url = wp_get_attachment_url($res['id']);
-                $content = str_replace($url_raw, $local_url, $content);
+                $replacements[$url_raw] = $local_url;
                 $success++;
             } else {
                 // D2：download_image 没返回 id 即本次下载失败（网络错误 /
@@ -1017,6 +1021,12 @@ class Skylaipr_Content {
                 if ($first_error === '' && is_array($res) && isset($res['error'])) $first_error = (string)$res['error'];
             }
             $processed_count++;
+        }
+        if (!empty($replacements)) {
+            uksort($replacements, function ($a, $b) { return strlen($b) - strlen($a); });
+            foreach ($replacements as $from => $to) {
+                $content = str_replace($from, $to, $content);
+            }
         }
         
         if($success > 0 && $content !== $post->post_content) {
@@ -1188,6 +1198,11 @@ class Skylaipr_Content {
         // 资源类判定（v2.2.11）：与 mu-plugin 的 lingganwu_resource_field()
         // 同口径；普通文章 $is_resource 为 false，沿用原提示词。
         $is_resource = $this->is_resource_post($pid);
+        // P2-5（B 单）：资源类提示词的行业限定词改后台可配置
+        // （resource_domain_label），默认留空用通用表述——通用插件
+        // 不再硬编码某一行业，其他行业站点不会跑偏。
+        $domain_label = trim((string)$core->get_opt('resource_domain_label', ''));
+        $resource_desc = ($domain_label !== '' ? $domain_label : '') . '资源下载文章';
 
         if ($do_polish && ($only === null || in_array('polish', $only, true))) {
             $attempted[] = 'polish';
@@ -1267,7 +1282,7 @@ class Skylaipr_Content {
             // 资源类：提资源主题词（资源类型、设计主题、适用场景、文件类型），
             // 禁用“zip下载、大文件、文件压缩、下载、资源下载”这类通用词。
             $prompt = $is_resource
-                ? "以下是一篇景观设计资源下载文章（标题：" . $post->post_title . "）。请基于内容提取5个资源主题词作为SEO标签，如资源类型、设计主题、适用场景、文件类型，用逗号分隔，不要其他文字和编号。不要用“zip下载、大文件、文件压缩、下载、资源下载”这类通用词：\n\n" . mb_substr(wp_strip_all_tags($text), 0, 1500)
+                ? "以下是一篇" . $resource_desc . "（标题：" . $post->post_title . "）。请基于内容提取5个资源主题词作为SEO标签，如资源类型、设计主题、适用场景、文件类型，用逗号分隔，不要其他文字和编号。不要用“zip下载、大文件、文件压缩、下载、资源下载”这类通用词：\n\n" . mb_substr(wp_strip_all_tags($text), 0, 1500)
                 : "请基于以下内容提取5个核心SEO标签，用逗号分隔，不要其他文字和编号：\n\n" . mb_substr(wp_strip_all_tags($text), 0, 1500);
             $any_attempted = true;
             $tags = $core->call_api([['role'=>'user', 'content'=>$prompt]]);
@@ -1295,7 +1310,7 @@ class Skylaipr_Content {
             // 资源类：按“资源名称 + 内容亮点 + 适用人群 + 规模大小”写摘要，
             // 不要写成通用下载说明（如文件压缩、解压、传输、节省空间）。
             $prompt = $is_resource
-                ? "以下是一篇景观设计资源下载文章（标题：" . $post->post_title . "）。请按“资源名称 + 内容亮点 + 适用人群 + 规模大小”写一段120字左右的中文SEO摘要，直接输出摘要，不要其他文字。不要写成通用下载说明（如文件压缩、解压、传输、节省空间）：\n\n" . mb_substr(wp_strip_all_tags($text), 0, 1500)
+                ? "以下是一篇" . $resource_desc . "（标题：" . $post->post_title . "）。请按“资源名称 + 内容亮点 + 适用人群 + 规模大小”写一段120字左右的中文SEO摘要，直接输出摘要，不要其他文字。不要写成通用下载说明（如文件压缩、解压、传输、节省空间）：\n\n" . mb_substr(wp_strip_all_tags($text), 0, 1500)
                 : "请为以下内容生成一段 120 字左右的中文 SEO 摘要，直接输出摘要，不要其他文字：\n\n" . mb_substr(wp_strip_all_tags($text), 0, 1500);
             $any_attempted = true;
             $excerpt = $core->call_api([['role'=>'user', 'content'=>$prompt]]);
@@ -1557,7 +1572,15 @@ class Skylaipr_Content {
     private function watermark($path) {
         if(!extension_loaded('gd')) return;
         $i=@getimagesize($path); if(!$i) return;
-        $im = ($i['mime']=='image/jpeg') ? @imagecreatefromjpeg($path) : @imagecreatefrompng($path);
+        // P2-4（B 单）：按真实 mime 选解码器。旧写法非 JPEG 一律
+        // imagecreatefrompng，WebP/GIF（公众号图大量 WebP）水印全部
+        // 静默跳过；GD 无对应函数时仍静默返回，不报错。
+        $mime = $i['mime'] ?? '';
+        if ($mime === 'image/jpeg') $im = @imagecreatefromjpeg($path);
+        elseif ($mime === 'image/png') $im = @imagecreatefrompng($path);
+        elseif ($mime === 'image/webp' && function_exists('imagecreatefromwebp')) $im = @imagecreatefromwebp($path);
+        elseif ($mime === 'image/gif' && function_exists('imagecreatefromgif')) $im = @imagecreatefromgif($path);
+        else return;
         if(!$im) return;
         $txt = Skylaipr_Core::instance()->get_opt('spider_wm_text', '@Skyline');
         $color = imagecolorallocatealpha($im, 255, 255, 255, 60);
@@ -1586,7 +1609,11 @@ class Skylaipr_Content {
         // L13：水印质量跟随 turbo_quality（旧写法写死 90，无视配置的 85）；
         // PNG 保存前 imagesavealpha(true)，透明通道不丢失。
         $quality = max(0, min(100, (int)Skylaipr_Core::instance()->get_opt('turbo_quality', 85)));
-        if($i['mime']=='image/jpeg') imagejpeg($im, $path, $quality);
+        // P2-4（B 单）：保存格式与原图一致，WebP/GIF 不再被写成 PNG
+        // 内容却顶着原扩展名。
+        if($mime=='image/jpeg') imagejpeg($im, $path, $quality);
+        elseif($mime=='image/webp' && function_exists('imagewebp')) { imagesavealpha($im, true); imagewebp($im, $path, $quality); }
+        elseif($mime=='image/gif' && function_exists('imagegif')) imagegif($im, $path);
         else { imagesavealpha($im, true); imagepng($im, $path, 9); }
         imagedestroy($im);
     }

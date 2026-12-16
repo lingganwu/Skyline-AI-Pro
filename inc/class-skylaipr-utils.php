@@ -2,11 +2,6 @@
 if (!defined('ABSPATH')) exit;
 
 class Skylaipr_Utils {
-    public static function sdk_integration() {
-        // 未实现：不要返回假成功。SDK 集成尚未接入，调用方应按 WP_Error 处理。
-        return new WP_Error('not_implemented', 'SDK 集成尚未实现。');
-    }
-
     /**
      * AI Quality Assessment（本地启发式打分，非 LLM 调用）
      *
@@ -119,19 +114,9 @@ class Skylaipr_Utils {
         return true;
     }
 
-    public static function translate_content($content, $target_lang = 'en') {
-        // 未实现：不要返回假成功。翻译功能尚未接入 API，调用方应按 WP_Error 处理。
-        return new WP_Error('not_implemented', '翻译功能尚未实现。');
-    }
-
     public static function manage_cache() {
         if (wp_using_ext_object_cache()) wp_cache_delete('skylaipr_ai_cache', 'skyline');
         return true;
     }
 
-    public static function get_help_docs() {
-        // 未实现：不要返回一句指向 README 的假成功。帮助文档尚未接入，
-        // 调用方应按 WP_Error 处理（正式文档见 readme.txt）。
-        return new WP_Error('not_implemented', '帮助文档尚未实现，请查看 readme.txt。');
-    }
 }

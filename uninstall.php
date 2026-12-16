@@ -15,6 +15,8 @@
  *  3. Post meta：插件写过的 14 个 _skylaipr_* 键（逐个精确删除，不用 LIKE）。
  *  4. Cron：4 个单次事件 hook 的全部已排期实例。
  *  5. Redis：sky:* 命名空间下的全部键（页面缓存、配置缓存、限流桶、统计等）。
+ *  6. 文件：uploads/skyline-ai-pro/.trash/ 回收站暂存图片（P2-6 B 单）——
+ *     卸载后无 Cron 接管 7 天保留期清理，不删会永久滞留。
  * 多站点：is_multisite() 时循环每个子站逐站清理。
  *
  * 明确不删的东西（用户内容 / 用户决策项）：
@@ -238,6 +240,42 @@ function skylaipr_ai_uninstall_delete_transients_by_prefix($prefix) {
     ));
 }
 
+/**
+ * 删除 uploads/skyline-ai-pro/.trash/ 及其全部暂存文件（P2-6 B 单）。
+ * 路径用 wp_upload_dir() 解析（多站点 switch_to_blog 后各站自己的
+ * uploads）；目录不存在或删除失败都静默跳过，不让卸载报错。
+ * 只处理 .trash 目录本身，绝不向上删 skyline-ai-pro/ 或 uploads/。
+ */
+function skylaipr_ai_uninstall_delete_trash() {
+    if (!function_exists('wp_upload_dir')) {
+        return;
+    }
+    $upload_dir = wp_upload_dir();
+    if (!is_array($upload_dir) || empty($upload_dir['basedir'])) {
+        return;
+    }
+    $trash_dir = rtrim($upload_dir['basedir'], '/') . '/skyline-ai-pro/.trash';
+    if (!is_dir($trash_dir)) {
+        return;
+    }
+    try {
+        $items = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($trash_dir, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($items as $item) {
+            if ($item->isDir()) {
+                @rmdir($item->getPathname());
+            } else {
+                @wp_delete_file($item->getPathname());
+            }
+        }
+        @rmdir($trash_dir);
+    } catch (Throwable $ignored) {
+        // 清理失败不中断卸载；残留文件仍在 uploads 下，用户可手动删。
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 单站清理
 // ---------------------------------------------------------------------------
@@ -272,7 +310,11 @@ function skylaipr_ai_uninstall_cleanup_site() {
         }
     }
 
-    // 5. Cron：不带参数清掉每个 hook 的全部已排期实例（本站的单次事件
+    // 5. .trash 回收站暂存图片（P2-6 B 单）：递归删目录内文件后删目录。
+    //    只删 .trash 本身，不碰同目录下 logs/ 与用户已同步的图片。
+    skylaipr_ai_uninstall_delete_trash();
+
+    // 6. Cron：不带参数清掉每个 hook 的全部已排期实例（本站的单次事件
     //    都带文章/附件 id 参数，不带参数即全清，与主文件停用清理同款）。
     if (function_exists('wp_clear_scheduled_hook')) {
         foreach ($skylaipr_uninstall_cron_hooks as $hook) {

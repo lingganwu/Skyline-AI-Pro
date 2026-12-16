@@ -50,18 +50,10 @@ class Skylaipr_Core {
         // 在的文件不覆盖（站长可自行加严）。
         $this->log_file = self::log_dir() . '/skylaipr_ai.log';
 
-        $log_dir = dirname($this->log_file);
-        if (!file_exists($log_dir)) {
-            wp_mkdir_p($log_dir);
-        }
-        $htaccess = $log_dir . '/.htaccess';
-        if (!file_exists($htaccess)) {
-            @file_put_contents($htaccess, "# Deny direct web access to log files.\n<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Deny from all\n</IfModule>\n");
-        }
-        $index_php = $log_dir . '/index.php';
-        if (!file_exists($index_php)) {
-            @file_put_contents($index_php, "<?php // Silence is golden.\n");
-        }
+        // P2-3（B 单）：日志目录的 wp_mkdir_p 与 .htaccess/index.php
+        // 存在性检查不在构造时做——构造在每个前台请求（含页面缓存命中）
+        // 都会跑，uploads 在 COS FUSE 挂载盘上时每次 file_exists 都是一
+        // 次远程探测。改到首次真正写日志时惰性执行（ensure_log_dir）。
         // L33：已装站点的 skylaipr_ai_settings 行仍是 autoload=yes——
         // admin.php 的 update_option(..., false) 只对新建行生效，已有行
         // 的 autoload 不会被改写。这里在 core 初始化时做一次版本化
@@ -84,17 +76,20 @@ class Skylaipr_Core {
     // 尽力而为，不记标记、不抛错。
     public function maybe_migrate_settings_autoload() {
         if (!function_exists('get_option') || !function_exists('update_option')) return false;
-        if (get_option('skylaipr_ai_settings_autoload_migrated', false)) return false;
+        if (get_option('skylaipr_ai_settings_autoload_migrated', false)) {
+            $this->ensure_marker_autoload('skylaipr_ai_settings_autoload_migrated');
+            return false;
+        }
         try {
             $existing = get_option('skylaipr_ai_settings', null);
             if ($existing === null) {
-                update_option('skylaipr_ai_settings_autoload_migrated', 1, false);
+                update_option('skylaipr_ai_settings_autoload_migrated', 1, true); // P2-3：标记 autoload=yes，免每请求 SQL
                 return false;
             }
             global $wpdb;
             if (isset($wpdb) && is_object($wpdb) && method_exists($wpdb, 'update') && isset($wpdb->options)) {
                 $wpdb->update($wpdb->options, ['autoload' => 'no'], ['option_name' => 'skylaipr_ai_settings']);
-                update_option('skylaipr_ai_settings_autoload_migrated', 1, false);
+                update_option('skylaipr_ai_settings_autoload_migrated', 1, true); // P2-3：标记 autoload=yes，免每请求 SQL
                 return true;
             }
             update_option('skylaipr_ai_settings', $existing, false);
@@ -102,6 +97,33 @@ class Skylaipr_Core {
             return false;
         }
         return false;
+    }
+
+    // P2-3（B 单）：迁移标记只有 1 字节，却在每个请求必读；autoload=no
+    // 时无对象缓存的站点每请求多打一次 SQL。标记改存 autoload=yes 后
+    // get_option 走 alloptions 缓存、零 SQL。已有标记行是一次性翻转
+    // （WHERE autoload='no'，翻完后更新命中 0 行；且翻转后标记进
+    // alloptions，后续请求连这条 UPDATE 也只在标记被读到时跑——
+    // 为避免每请求一条空 UPDATE，用静态标记保证每请求至多一次，
+    // 跨请求靠 autoload 列本身已是 yes 后 WHERE 不再命中）。
+    private function ensure_marker_autoload($option) {
+        static $checked = [];
+        if (isset($checked[$option])) return;
+        $checked[$option] = true;
+        // 标记已在 alloptions 里 = 已是 autoload=yes，直接返回、零 SQL；
+        // 不在 alloptions 却能读到值 = 旧行 autoload=no，翻转一次，
+        // 下个请求起标记进 alloptions，本函数不再打库。
+        if (function_exists('wp_load_alloptions')) {
+            $all = wp_load_alloptions();
+            if (is_array($all) && array_key_exists($option, $all)) return;
+        }
+        global $wpdb;
+        if (isset($wpdb) && is_object($wpdb) && method_exists($wpdb, 'query') && isset($wpdb->options)) {
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$wpdb->options} SET autoload = 'yes' WHERE option_name = %s AND autoload = 'no'",
+                $option
+            ));
+        }
     }
 
     // v2.2.10（WP.org 第二轮审核）：sky_/skyline_ 前缀全部改名 skylaipr_
@@ -115,7 +137,10 @@ class Skylaipr_Core {
     // Redis 的 sky: 键命名空间是运行时数据键、不是代码标识符，不改名。
     public function maybe_migrate_prefix_2210() {
         if (!function_exists('get_option') || !function_exists('update_option')) return false;
-        if (get_option('skylaipr_prefix_migrated_2210', false)) return false;
+        if (get_option('skylaipr_prefix_migrated_2210', false)) {
+            $this->ensure_marker_autoload('skylaipr_prefix_migrated_2210');
+            return false;
+        }
         try {
             $options = [
                 'skyline_ai_settings' => 'skylaipr_ai_settings',
@@ -149,7 +174,7 @@ class Skylaipr_Core {
                     wp_clear_scheduled_hook($hook);
                 }
             }
-            update_option('skylaipr_prefix_migrated_2210', 1, false);
+            update_option('skylaipr_prefix_migrated_2210', 1, true); // P2-3：标记 autoload=yes，免每请求 SQL
             return true;
         } catch (Throwable $e) {
             return false;
@@ -185,7 +210,6 @@ class Skylaipr_Core {
         add_action('wp_ajax_skylaipr_clear_logs', [$this, 'handle_clear_logs']);
         add_action('wp_ajax_skylaipr_save_prompt', [$this, 'handle_save_prompt']);
         add_action('wp_ajax_skylaipr_get_prompts', [$this, 'handle_get_prompts']);
-        add_action('wp_ajax_skylaipr_check_quality', [$this, 'handle_check_quality']);
         add_action('wp_ajax_skylaipr_delete_prompt', [$this, 'handle_delete_prompt']);
         add_action('wp_enqueue_scripts', [$this, 'enqueue_waifu_assets']);
         add_action('wp_footer', [$this, 'render_waifu']);
@@ -397,6 +421,7 @@ class Skylaipr_Core {
             'auto_slug' => ['group'=>'seo', 'type'=>'bool', 'label'=>'自动生成英文 Slug', 'desc'=>'开启后每次自动生成单独调用一次 API（计一次 api_calls）。', 'default'=>true],
             'auto_excerpt' => ['group'=>'seo', 'type'=>'bool', 'label'=>'自动生成摘要', 'desc'=>'开启后每次自动生成单独调用一次 API（计一次 api_calls）。', 'default'=>true],
             'auto_polish' => ['group'=>'seo', 'type'=>'bool', 'label'=>'发布前 AI 智能润色', 'desc'=>'含 Gutenberg 区块标记的文章会跳过润色；长文分段润色后拼接，段落边界处可能有轻微不连贯。', 'default'=>false],
+            'resource_domain_label' => ['group'=>'seo', 'type'=>'text', 'label'=>'资源类文章行业词', 'desc'=>'子比付费资源文章自动生成标签/摘要时拼进提示词的行业限定词，如“景观设计”；留空则用通用“资源下载”表述，不带行业限定。', 'default'=>''],
             'link_enable' => ['group'=>'seo', 'type'=>'bool', 'label'=>'自动内链', 'default'=>false],
             'link_pairs' => ['group'=>'seo', 'type'=>'textarea', 'label'=>'内链关键词 (词|链接)'],
             'seo_output_meta' => ['group'=>'seo', 'type'=>'bool', 'label'=>'输出 SEO Meta（description 与 OG）', 'desc'=>'仅当主题不输出 description/OG 时开启；主题已输出时开启会造成重复 meta。默认关闭。', 'default'=>false],
@@ -545,7 +570,28 @@ class Skylaipr_Core {
         return (bool)$fs->put_contents($file, $contents);
     }
 
+    // P2-3（B 单）：首次写日志时才建目录并补 .htaccess/index.php
+    // 防护文件，每请求最多探测一次（静态标记）；不写日志的请求零探测。
+    private function ensure_log_dir() {
+        static $done = false;
+        if ($done) return;
+        $done = true;
+        $log_dir = dirname($this->log_file);
+        if (!file_exists($log_dir)) {
+            wp_mkdir_p($log_dir);
+        }
+        $htaccess = $log_dir . '/.htaccess';
+        if (!file_exists($htaccess)) {
+            @file_put_contents($htaccess, "# Deny direct web access to log files.\n<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Deny from all\n</IfModule>\n");
+        }
+        $index_php = $log_dir . '/index.php';
+        if (!file_exists($index_php)) {
+            @file_put_contents($index_php, "<?php // Silence is golden.\n");
+        }
+    }
+
     public function log($msg, $type = 'info', $context = 'System') {
+        $this->ensure_log_dir();
         $timestamp = current_time('Y-m-d H:i:s');
         // 日志轮转：按天切分（skylaipr_ai-YYYYMMDD-<随机后缀>.log），只保留最近 7 天，防无限膨胀
         $dir = dirname($this->log_file);
@@ -649,7 +695,10 @@ class Skylaipr_Core {
         }
         return $fallback;
     }
-    public function call_api($messages, $temp = 0.7, $with_system = true) {
+    // P2-2（B 单）：$bypass_cache=true 时不读不写响应缓存——测试连接
+    // 必须真实打一次 API（换错 Key 也要报失败），编辑器二次重写/续写
+    // 必须拿到新结果，不能一直回同一条缓存。
+    public function call_api($messages, $temp = 0.7, $with_system = true, $bypass_cache = false) {
         $k = $this->get_opt('api_key'); 
         if(!$k) return new WP_Error('skylaipr_api_key_missing', 'Error: API Key missing');
 
@@ -668,9 +717,11 @@ class Skylaipr_Core {
         }
 
         // M4：缓存 key 拼入 api_base，换 API 端点后不再命中旧厂商的缓存响应。
-        $hash_key = 'skylaipr_api_' . md5(json_encode($messages) . $temp . $this->get_opt('chat_model') . $this->get_opt('api_base'));
+        // P2-2（B 单）：key 再拼入 API Key 的 sha256 指纹（只进哈希、
+        // 不存明文），换 Key 后不再命中旧 Key 的缓存响应。
+        $hash_key = 'skylaipr_api_' . md5(wp_json_encode($messages) . $temp . $this->get_opt('chat_model') . $this->get_opt('api_base') . hash('sha256', (string)$k));
         $infra = class_exists('Skylaipr_Infra') ? Skylaipr_Infra::instance() : null;
-        if ($infra && method_exists($infra, 'cache_get')) {
+        if (!$bypass_cache && $infra && method_exists($infra, 'cache_get')) {
             $cached = $infra->cache_get($hash_key);
             if ($cached) return $cached;
         }
@@ -679,7 +730,7 @@ class Skylaipr_Core {
         
         $args = [
             'headers' => ['Authorization' => 'Bearer '.$k, 'Content-Type' => 'application/json'],
-            'body' => json_encode([
+            'body' => wp_json_encode([
                 'model' => $this->get_opt('chat_model'), 
                 'messages' => $messages, 
                 'temperature' => $temp
@@ -718,7 +769,7 @@ class Skylaipr_Core {
             return new WP_Error('skylaipr_api_empty', 'API Error: Empty Response');
         }
 
-        if ($infra) {
+        if (!$bypass_cache && $infra) {
             // API 缓存 TTL 统一走 redis_ttl，不再写死 3600 秒。
             $infra->cache_set($hash_key, $content, (int)$this->get_opt('redis_ttl', 3600));
         }
@@ -728,7 +779,8 @@ class Skylaipr_Core {
     public function handle_api_test() {
         check_ajax_referer('skylaipr_ai_test_nonce'); 
         if(!current_user_can('manage_options')) wp_send_json_error('Unauthorized');
-        $res = $this->call_api([['role'=>'user', 'content'=>'Ping']]);
+        // P2-2（B 单）：测试连接绕过缓存，换上错误 Key 必须报失败。
+        $res = $this->call_api([['role'=>'user', 'content'=>'Ping']], 0.7, true, true);
         if (is_wp_error($res)) {
             wp_send_json_error($res->get_error_message());
         }
@@ -1026,7 +1078,9 @@ class Skylaipr_Core {
         
         // N-D2：slug_en 要求只输出英文 slug，system 人设里的“中文回答”
         // 会与之冲突——该任务不拼 system 消息（call_api 第 3 参数）。
-        $res = $this->call_api([['role'=>'user', 'content'=>$prompt]], 0.7, $t !== 'slug_en');
+        // P2-2（B 单）：重写/续写是用户主动点的生成动作，绕过缓存，
+        // 保证二次点击拿到新结果而非同一条缓存。
+        $res = $this->call_api([['role'=>'user', 'content'=>$prompt]], 0.7, $t !== 'slug_en', in_array($t, ['rewrite', 'continue'], true));
         
         // R2：call_api 失败返回 WP_Error，不再是含 "Error" 的字符串。
         if (is_wp_error($res)) {
@@ -1076,12 +1130,9 @@ class Skylaipr_Core {
         wp_send_json_error('Prompt not found');
     }
 
-    public function handle_check_quality() {
-        check_ajax_referer('skylaipr_quality_nonce');
-        if(!current_user_can('edit_posts')) wp_send_json_error('Unauthorized');
-        $content = wp_kses_post( wp_unslash( $_POST['content'] ?? '' ) );
-        wp_send_json_success(Skylaipr_Utils::assess_quality($content));
-    }
+    // P3（B 单）：原 wp_ajax_skylaipr_check_quality 端点已移除——全仓
+    // 没有任何地方创建 skylaipr_quality_nonce 或发起该请求，是悬空端点。
+    // 本地启发式打分仍可经 skylaipr_ai_assess_quality() 调用。
 
     public function handle_gen_img() {
         check_ajax_referer('skylaipr_ai_task_nonce');
@@ -1115,7 +1166,7 @@ class Skylaipr_Core {
         $args = [
             'headers' => ['Authorization' => 'Bearer '.$k, 'Content-Type' => 'application/json'],
             // L8：补尺寸参数，默认 1024x1024。
-            'body' => json_encode(['model' => $this->get_opt('image_model'), 'prompt' => $prompt, 'size' => '1024x1024']),
+            'body' => wp_json_encode(['model' => $this->get_opt('image_model'), 'prompt' => $prompt, 'size' => '1024x1024']),
             'timeout' => 120
         ];
         $r = wp_remote_post($img_url, $args);
